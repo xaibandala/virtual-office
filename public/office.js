@@ -340,7 +340,7 @@ function homeSpot(p) {
   switch (p.agent.status) {
     case 'working':
     case 'waiting': return { x: d.x, y: d.y + 14, pose: 'sit' };
-    case 'done': return { x: d.x + 72, y: d.y + 52, pose: 'stand' };
+    case 'done': return { x: d.x, y: d.y + 14, pose: 'sit' }; // back in the chair, on the phone
     default: return couchSeat(p);
   }
 }
@@ -1021,9 +1021,22 @@ function drawPerson(p, t) {
   // arms
   const typing = pose === 'sit' && (status === 'working' || (p.isBoss && Math.floor((t + 300) / 240) % 2 === 0));
   const up = frame % 2;
+  // not working and not busy: sitting with the phone, scrolling TikTok
+  const onPhone = pose === 'sit' && !typing && !p.isBoss && status === 'done' && !p.act;
   if (typing) {
     px(0, 6, 1, 3, L.shirtDark); px(9, 6, 1, 3, L.shirtDark);
     px(1, 9 - up, 2, 1, L.skin); px(7, 9 - (1 - up), 2, 1, L.skin);
+  } else if (onPhone) {
+    px(0, 6, 1, 3, L.shirtDark); px(9, 6, 1, 3, L.shirtDark);
+    px(1, 8.5, 2, 1, L.skin); px(7, 8.5, 2, 1, L.skin);   // forearms in
+    px(3.3, 5.8, 3.4, 4.4, '#111318');                    // phone
+    const clip = Math.floor((t + p.t0) / 70) % 4;          // swipe to the next video now and then
+    const scr = ['#ff2d6f', '#25f4ee', '#ffcf4a', '#9b7bff'][clip];
+    const swipe = ((t + p.t0) % 70) < 6 ? ((t + p.t0) % 70) / 6 : 1;
+    px(3.6, 6.1, 2.8, 3.8 * swipe, scr);
+    px(3.6, 6.1 + 3.8 * swipe, 2.8, 3.8 * (1 - swipe), '#1d1f27');
+    px(5.6, 7, 0.5, 0.5, '#ffffff'); px(5.6, 7.8, 0.5, 0.5, '#ffffff'); // like / comment icons
+    px(2, 9, 1.4, 1.2, L.skin); px(6.6, 9, 1.4, 1.2, L.skin);           // hands holding it
   } else if (pose === 'stretch') {
     px(0, 1, 1, 5, L.shirtDark); px(9, 1, 1, 5, L.shirtDark);
     px(0, 0, 1, 1, L.skin); px(9, 0, 1, 1, L.skin);
@@ -1060,6 +1073,10 @@ function drawPerson(p, t) {
   const blink = Math.floor((t + p.t0) / 4) % 50 === 0;
   if (p.isBoss) { px(2.6, 2.8, 2, 1, '#111'); px(5.4, 2.8, 2, 1, '#111'); px(4.6, 3, 0.8, 0.4, '#111'); } // shades
   else if (asleep || blink) { px(3 + hx, 3.5, 1, 0.34, '#2a1b14'); px(6 + hx, 3.5, 1, 0.34, '#2a1b14'); }
+  else if (onPhone) {
+    px(3, 3.4, 1, 0.7, '#2a1b14'); px(6, 3.4, 1, 0.7, '#2a1b14');
+    ctx.globalAlpha = 0.12; px(2, 3, 6, 3, ['#ff2d6f', '#25f4ee', '#ffcf4a', '#9b7bff'][Math.floor((t + p.t0) / 70) % 4]); ctx.globalAlpha = 1;
+  }
   else { px(3 + hx, 3, 1, 1, '#2a1b14'); px(6 + hx, 3, 1, 1, '#2a1b14'); }
   if (status === 'done' || p.isBoss) { px(4 + hx, 4.6, 2, 0.4, '#8a4a3a'); px(3.6 + hx, 4.3, 0.4, 0.4, '#8a4a3a'); px(6 + hx, 4.3, 0.4, 0.4, '#8a4a3a'); }
   else px(4 + hx, 4.6, 2, 0.34, '#8a4a3a');
@@ -1114,7 +1131,7 @@ function drawBubble(p, t) {
     else if (a.tool) { label = a.tool; col = COLORS.working; }
     else { label = '.'.repeat(1 + Math.floor(t / 15) % 3).padEnd(3, ' '); col = COLORS.working; }
   } else if (a.status === 'waiting') { label = '? needs you'; col = COLORS.waiting; }
-  else { label = '! done'; col = COLORS.done; }
+  else { label = p.pose === 'sit' && !p.path.length ? ['♪', '♪ ♫', '♫ ♪ ♫'][Math.floor(t / 20) % 3] : '! done'; col = COLORS.done; }
   bubble(p, top, shorten(label, 14), col, a.status !== 'working' ? Math.round(Math.sin(t / 8) * 2) : 0);
 }
 
@@ -1421,6 +1438,7 @@ canvas.addEventListener('mousemove', ev => {
     tipEl.replaceChildren(el('b', null, a.title), el('div', 'muted', `${deskName(p)} · ${a.project} · ${STATUS_LABEL[a.status]}`));
     if (a.status === 'working') tipEl.append(el('div', null, a.tool ? `${a.tool}${a.toolDetail ? ': ' + a.toolDetail : ''}` : 'Thinking…'));
     if (p.act && ACT_LABEL[p.act.kind]) tipEl.append(el('div', 'muted', ACT_LABEL[p.act.kind]));
+    else if (a.status === 'done' && p.pose === 'sit' && !p.path.length) tipEl.append(el('div', 'muted', 'Done, scrolling TikTok until the next task'));
   }
   const stage = document.getElementById('stage').getBoundingClientRect();
   tipEl.style.left = (ev.clientX - stage.left + 14) + 'px';
