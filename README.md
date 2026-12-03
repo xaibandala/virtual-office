@@ -10,13 +10,14 @@ A pixel-art office for your AI coding agents. Every Claude Code and Codex sessio
 Office life on top of that:
 
 - **Coffee runs**: when a tool has been running for 20+ seconds, the agent walks to the coffee bar (its monitor keeps glowing) and heads back as soon as the tool finishes.
+- **Unlimited coffee**: the coffee bar is free and bottomless. Finished and idle agents, the boss and resting interns all drop by for a cup, and the chalkboard on the bar counts the cups poured today.
 - **Gossip**: finished agents chat with teammates in the corridor or at the water cooler, with speech bubbles.
 - **Desk visits and stretches**: working agents now and then drop by a teammate's desk or stand up to stretch.
 - **The boss**: you. The boss is named after the login of whoever runs the office (`xai.bandala` becomes `xai`); set `BOSS_NAME` to choose another name. The boss works in the glass corner office. Every time you send a prompt to a Claude Code or Codex session, the boss walks to that agent's desk and hands it over in a gold speech bubble showing the start of your prompt, and the agent answers "on it!". Several prompts in a row are delivered one after another. When there's nothing to deliver, the boss does a random floor round every 3-5 minutes ("ETA?", "nice work!", "wake up!") in a plain bubble.
 
 **Reporting to the boss.** When an agent finishes a task it walks to the boss office, stands in front of the desk and reports the first line of its final reply; the boss answers and the agent goes back to its desk. Agents that finish together queue up and report one at a time. Every report is kept in the side panel under Boss’s inbox (the last 20, saved in your browser).
 
-**Interns (helper agents).** When a session sends out helpers, each one walks in as a small intern with a yellow visitor badge, stands in front of its parent's desk with a bubble showing its current tool, then says "done!" and walks out when it finishes. Hover an intern to see what it's working on; the parent's card in the side panel lists its working helpers.
+**Interns (helper agents).** Every helper a session sent out in the last 8 hours has a seat in the **AI AGENTS INTERN** room along the bottom of the office (Claude interns on the left, Codex interns on the right), with its role and "for Claude #1" under its desk. While a helper works, it gets up, walks through the doorway to its parent's desk and stands there with a bubble showing its current tool. When it finishes it says "done!" and goes back to its seat, so finished helpers stay visible like the main agents. Up to 6 seats per team; working helpers come first, then the most recent. Hover an intern to see what it did; the parent's card says how many finished helpers are in the intern room.
 
 - Claude Code: subagents from the Agent tool (`~/.claude/projects/<project>/<session>/subagents/`).
 - Codex: helper sessions that name a parent thread, such as guardian safety reviews and spawned agents.

@@ -136,25 +136,26 @@ function projectLabel(cwd) {
   return baseName(cwd);
 }
 
-const INTERN_FRESH_MS = 60 * 1000;   // a finished helper stays this long so it can say goodbye
+const INTERNS_PER_PARENT = 6;          // most recent helpers kept per session (working ones first)
 const INTERN_STALE_MS = 5 * 60 * 1000; // an unfinished helper with no log writes for this long is treated as gone
 
 // Claude Code helpers (Agent tool): <project>/<session>/subagents/agent-*.jsonl + agent-*.meta.json
 async function claudeInterns(file, now) {
-  const dir = path.join(file.replace(/.jsonl$/, ''), 'subagents');
+  const dir = path.join(file.replace(/\.jsonl$/, ''), 'subagents');
   let names;
   try { names = await fsp.readdir(dir); } catch { return []; }
   const out = [];
   for (const n of names) {
     if (!n.endsWith('.meta.json')) continue;
-    const log = path.join(dir, n.replace(/.meta.json$/, '.jsonl'));
+    const log = path.join(dir, n.replace(/\.meta\.json$/, '.jsonl'));
     let mtime;
     try { mtime = (await fsp.stat(log)).mtimeMs; } catch { continue; }
     let meta = {};
     try { meta = JSON.parse(await fsp.readFile(path.join(dir, n), 'utf8')); } catch { /* half-written */ }
-    const finished = meta.finished === true;
     const age = now - mtime;
-    if (finished ? age > INTERN_FRESH_MS : age > INTERN_STALE_MS) continue;
+    if (age > ACTIVE_HOURS * 3600e3) continue;
+    // finished, or no log writes for a while (stopped without saying so)
+    const finished = meta.finished === true || age > INTERN_STALE_MS;
     let tool = '', detail = '';
     if (!finished) {
       for (const e of parseLines(await readTail(log, 64 * 1024))) {
@@ -163,12 +164,13 @@ async function claudeInterns(file, now) {
       }
     }
     out.push({
-      id: 'claude-sub:' + n.replace(/.meta.json$/, ''),
+      id: 'claude-sub:' + n.replace(/\.meta\.json$/, ''),
       role: meta.agentType || 'helper', label: clip(meta.description || '', 60),
       status: finished ? 'done' : 'working', tool, toolDetail: detail, lastActivity: mtime,
     });
   }
-  return out.sort((a, b) => a.id.localeCompare(b.id)).slice(0, 6);
+  return out.sort((a, b) => (a.status === 'working' ? 0 : 1) - (b.status === 'working' ? 0 : 1) || b.lastActivity - a.lastActivity)
+    .slice(0, INTERNS_PER_PARENT);
 }
 
 // Reads the useful entries at the end of a log. Some single lines are over 1 MB (saved request
@@ -311,17 +313,20 @@ async function scanCodex(now) {
   for (const a of agents) a.interns = [];
   for (const h of helpers) {
     const parent = byId.get(h.meta.parent);
-    if (!parent || now - h.mtime > INTERN_STALE_MS) continue;
+    if (!parent) continue;
     const c = await parseCodex(h.file, h.mtime, now, titles).catch(() => null);
     if (!c) continue;
-    const working = c.status === 'working' || c.status === 'waiting';
-    if (!working && now - c.lastActivity > INTERN_FRESH_MS) continue;
+    const working = (c.status === 'working' || c.status === 'waiting') && now - h.mtime < INTERN_STALE_MS;
     const role = h.meta.role || 'helper';
     parent.interns.push({
       id: 'codex-sub:' + (h.meta.id || path.basename(h.file)), role,
       label: role === 'guardian' ? 'Safety review of an action' : clip(c.title, 60),
       status: working ? 'working' : 'done', tool: c.tool, toolDetail: c.toolDetail, lastActivity: c.lastActivity,
     });
+  }
+  for (const a of agents) {
+    a.interns.sort((x, y) => (x.status === 'working' ? 0 : 1) - (y.status === 'working' ? 0 : 1) || y.lastActivity - x.lastActivity);
+    a.interns = a.interns.slice(0, INTERNS_PER_PARENT);
   }
   return agents;
 }
