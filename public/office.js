@@ -47,6 +47,17 @@ const HAIR = ['#2b1d14', '#5a3a22', '#a0622d', '#d9b26a', '#1c1c24', '#8c8c99', 
 
 let BOSS_NAME = 'boss'; // replaced by the server's answer (login name or BOSS_NAME)
 
+// Christmas season: Dec 1 - Jan 6. Force it with ?theme=xmas or switch it off with ?theme=none.
+const XMAS = (() => {
+  const q = new URLSearchParams(location.search).get('theme');
+  if (q === 'xmas') return true;
+  if (q === 'none') return false;
+  const d = new Date();
+  return d.getMonth() === 11 || (d.getMonth() === 0 && d.getDate() <= 6);
+})();
+const XMAS_TREES = []; // { x, base, h } filled in by buildRoom; lights are drawn live
+let WINDOW_XS = [];
+
 const SAY = {
   gossip: ['lunch?', 'did u see that PR?', 'lol', 'standup in 5', 'coffee later?', 'who broke prod?', 'TGIF!',
     'new ticket again', 'so true', 'haha', 'merge conflict :(', 'ship it', 'nice!', 'meeting again?', 'ikr',
@@ -520,6 +531,16 @@ function thinkAgent(p, now, wall) {
   }
 }
 
+if (XMAS) {
+  SAY.gossip.push('merry xmas!', 'secret santa?', 'noche buena plans?', 'simbang gabi?', 'xmas party!', 'got my gift?',
+    'bonus when?', 'jingle bells', 'puto bumbong!', 'code freeze soon');
+  SAY.free.push('peppermint latte', 'hot choco!', 'eggnog?');
+  SAY.bossWorking.push('ho ho ho!', 'before xmas ok?', 'merry xmas!');
+  SAY.bossDone.push('ho ho ho!', '13th month soon', 'merry xmas!', 'xmas bonus!');
+  SAY.bossIdle.push('santa is watching', 'ho ho... wake up');
+  SAY.bossCoffee.push('hot choco', 'eggnog');
+}
+
 // Your prompts, waiting for the boss to deliver them: [{ id, text }]
 const bossQueue = [];
 const ROUND_MS = () => 180000 + Math.random() * 120000; // random floor rounds every 3-5 minutes
@@ -711,7 +732,8 @@ function buildRoom(hour) {
   const extra = [];
   for (let wx = W + 40; wx + 94 <= W + OX; wx += 200) extra.push(wx);
   for (let wx = -134; wx >= -OX + 4; wx -= 200) extra.push(wx);
-  for (const wx of [336, 534, ...extra]) {
+  WINDOW_XS = [336, 534, ...extra];
+  for (const wx of WINDOW_XS) {
     R(wx - 4, 16, 98, 58, '#20242f');
     const grd = g.createLinearGradient(0, 20, 0, 70);
     grd.addColorStop(0, sky1); grd.addColorStop(1, sky2);
@@ -719,6 +741,7 @@ function buildRoom(hour) {
     if (night) for (let i = 0; i < 6; i++) R(wx + ((i * 37 + wx) % 84) + 3, 24 + ((i * 23 + wx) % 40), 2, 2, '#fff8');
     else { R(wx + 14, 38, 26, 6, '#ffffffcc'); R(wx + 20, 33, 14, 6, '#ffffffcc'); }
     R(wx + 43, 20, 4, 50, '#20242f'); R(wx, 43, 90, 4, '#20242f');
+    if (XMAS) { R(wx, 66, 90, 4, '#f4f8ff'); R(wx + 6, 64, 30, 2, '#f4f8ff'); R(wx + 56, 64, 24, 2, '#f4f8ff'); R(wx, 43, 90, 2, '#f4f8ff'); }
   }
 
   // team plaques
@@ -845,15 +868,62 @@ function buildRoom(hour) {
     for (const [dx, dy, s] of [[-10, -14, 12], [2, -18, 12], [-4, -26, 10], [-14, -6, 9], [6, -8, 10]]) g.fillRect(x + dx, y + dy, s, s);
     g.fillStyle = '#56a866'; g.fillRect(x - 2, y - 22, 6, 6); g.fillRect(x - 10, y - 10, 5, 5);
   };
-  plant(20, WALL + 6); plant(940, WALL + 6); plant(470, CORRIDOR_Y - 18); plant(12, 440); plant(572, 470);
+  XMAS_TREES.length = 0;
+  const tree = (x, base, h) => {
+    XMAS_TREES.push({ x, base, h });
+    R(x - 4, base - 8, 8, 8, '#5a3a22');
+    const tiers = 3, th = (h - 14) / tiers;
+    for (let i = 0; i < tiers; i++) {
+      const top = base - 8 - (i + 1) * th + (i ? 4 : 0), rows = th + (i ? 4 : 2), maxW = h * 0.62 * (1 - i * 0.24);
+      for (let r = 0; r < rows; r += 2) { const w = Math.max(2, maxW * (r + 2) / rows); R(x - w / 2, top + r, w, 2, r % 4 ? '#2a7038' : '#2f7d3e'); }
+    }
+    const ty = base - 8 - h + 14;
+    R(x - 1, ty - 8, 2, 8, '#e8b84a'); R(x - 4, ty - 5, 8, 2, '#e8b84a'); R(x - 2, ty - 7, 4, 6, '#ffd84a'); // star
+    // presents
+    R(x - 22, base - 8, 12, 9, '#d42a2a'); R(x - 17, base - 8, 2, 9, '#f4d03f'); R(x - 22, base - 5, 12, 2, '#f4d03f');
+    R(x + 9, base - 10, 13, 11, '#2f6fd4'); R(x + 14, base - 10, 3, 11, '#ffffff'); R(x + 9, base - 6, 13, 2, '#ffffff');
+    R(x - 7, base - 4, 10, 6, '#e8b84a'); R(x - 3, base - 4, 2, 6, '#d42a2a');
+  };
+  if (XMAS) {
+    tree(470, CORRIDOR_Y + 4, 64); // in place of the corridor plant
+    tree(560, 480, 34);            // boss office
+    if (OX >= 70) { tree(-OX / 2, 590, 110); tree(W + OX / 2, 590, 110); } // big trees in the side lounges
+    // garland along the wall
+    for (let x = X0; x < X0 + XW; x += 16) { R(x, WALL - 17, 16, 4, '#2f7d3e'); R(x + 3, WALL - 14, 10, 3, '#2a7038'); R(x + 6, WALL - 12, 4, 2, '#2a7038'); }
+    plant(20, WALL + 6); plant(940, WALL + 6); plant(12, 440);
+  } else {
+    plant(20, WALL + 6); plant(940, WALL + 6); plant(470, CORRIDOR_Y - 18); plant(12, 440); plant(572, 470);
+  }
 
   // mesh office chairs
   for (const team of ['claude', 'codex']) for (const d of SLOTS[team]) drawChair(g, d.x, d.y);
   return c;
 }
 
+const BULBS = ['#ff4d4d', '#ffd84a', '#4dd2ff', '#7dff7a', '#ff7af0'];
+function drawXmasLive(t) {
+  for (const wx of WINDOW_XS) for (let i = 0; i < 9; i++) { // snow outside
+    const fx = wx + 2 + ((((i * 29 + wx * 7) % 86) + 86) % 86), fy = 20 + ((((t * (0.25 + (i % 3) * 0.1) + i * 13 + wx) % 44) + 44) % 44);
+    rect(fx + Math.sin((t + i * 20) / 30) * 2, fy, 2, 2, '#ffffffdd');
+  }
+  for (let x = -OX - (OX % 24), i = 0; x < W + OX; x += 24, i++) { // garland bulbs
+    const on = (i + Math.floor(t / 25)) % 3 !== 0;
+    rect(x + 7, WALL - 11, 3, 3, on ? BULBS[i % BULBS.length] : '#3a3f52');
+  }
+  for (const tr of XMAS_TREES) {
+    const n = Math.round(tr.h / 5);
+    for (let i = 0; i < n; i++) {
+      const fy = (i * 0.618) % 1 * 0.85 + 0.08, ry = tr.base - 8 - (tr.h - 14) * (1 - fy);
+      const half = tr.h * 0.62 * 0.5 * fy * 0.9, rx = tr.x + (((i * 0.37) % 1) * 2 - 1) * half;
+      const on = (i + Math.floor(t / 18)) % 4 !== 0;
+      rect(rx - 1, ry - 1, 2, 2, on ? BULBS[i % BULBS.length] : '#1d4a28');
+    }
+  }
+}
+
 // Live wall: sprint board stickies, CI dashboard and rack lights follow the real sessions.
 function drawLiveWall(t) {
+  if (XMAS) drawXmasLive(t);
   text('CUPS', 234, 426, { size: 7, color: '#ffffffaa' });
   text(String(cups), 234, 436, { size: 10, color: '#ffd98a' });
   const agents = data ? data.agents : [];
@@ -1033,6 +1103,7 @@ function drawPerson(p, t) {
   px(1, 6, 8, 5, L.shirt);
   px(3, 6, 4, 1, L.collar);
   if (L.team === 'codex') px(1, 8, 8, 1, L.collar);
+  if (XMAS && !p.isBoss) { px(1, 9, 8, 0.6, '#ffffffaa'); px(2, 7.6, 0.6, 0.6, '#ffffffcc'); px(7, 7.6, 0.6, 0.6, '#ffffffcc'); } // xmas sweater
   if (p.isIntern) { px(5, 6, 0.5, 2, '#ffd84a'); px(5, 8, 1.5, 1.5, '#ffd84a'); } // lanyard + visitor badge
   if (p.isBoss) { px(4.5, 6, 1, 4, '#c0392b'); px(2, 7, 1, 3, '#2c3350'); px(7, 7, 1, 3, '#2c3350'); }
   // arms
@@ -1083,7 +1154,12 @@ function drawPerson(p, t) {
   if (L.style === 0) { px(1 + hx, 2, 1, 1, L.hair); px(8 + hx, 2, 1, 1, L.hair); }
   if (L.style === 1) { px(1 + hx, 2, 1, 4, L.hair); px(8 + hx, 2, 1, 4, L.hair); }
   if (L.style === 2) { px(4 + hx, -1, 2, 1, L.hair); px(1 + hx, 2, 1, 2, L.hair); }
-  if (p.isBoss) { // gold crown
+  if (XMAS) {
+    const [cone, trim, pom] = p.isTeam ? ['#1f8a4c', '#d42a2a', '#ffd84a'] : ['#d42a2a', '#f4f4f4', p.isBoss ? '#e8b84a' : '#ffffff'];
+    px(2.4 + hx, -2.2, 5.2, 1.4, cone); px(3.4 + hx, -3.3, 3.6, 1.2, cone); px(5 + hx, -4.2, 2.6, 1, cone); px(7.2 + hx, -4, 1.3, 1.8, cone);
+    px(7.4 + hx, -2.6, 1.6, 1.6, pom);
+    px(1.6 + hx, -1, 6.8, 1.4, trim);
+  } else if (p.isBoss) { // gold crown
     px(3, -1, 4, 1, '#e8b84a'); px(3, -2, 1, 1, '#e8b84a'); px(4.5, -2, 1, 1, '#e8b84a'); px(6, -2, 1, 1, '#e8b84a');
   }
   // face
@@ -1113,7 +1189,7 @@ function bubble(p, top, label, border, bounce = 0, fill = '#ffffff', color = '#2
 function drawBubble(p, t) {
   const pose = p.path.length ? 'walk' : p.pose;
   const S = p.scale || 3;
-  const top = p.y - (pose === 'couch' ? 14 : 16) * S - (p.isBoss ? 14 : 10);
+  const top = p.y - (pose === 'couch' ? 14 : 16) * S - (p.isBoss ? 14 : 10) - (XMAS ? 3 * S : 0);
   if (p.say && performance.now() < p.sayUntil) {
     const len = p.sayGold ? 22 : 18;
     return bubble(p, top, shorten(p.say, len), p.sayGold ? '#e8b84a' : '#9aa0b5', 0, p.sayGold ? '#fff6dd' : '#ffffff');
@@ -1469,6 +1545,8 @@ canvas.addEventListener('click', ev => {
   renderPanel();
   if (p && !p.isBoss) { const c = listEl.querySelector(`[data-id="${CSS.escape(p.id)}"]`); if (c) c.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }
 });
+
+if (XMAS) { const h1 = document.querySelector('h1'); if (h1) h1.textContent = 'Virtual Office 🎄'; }
 
 // ---------- polling ----------
 async function poll() {
