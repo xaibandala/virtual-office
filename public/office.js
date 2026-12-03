@@ -964,14 +964,31 @@ function drawBossDesk(t) {
   rect(x - 70, y, 140, 4, '#6b4029');
   rect(x - 70, y + 30, 140, 24, '#33190f');
   rect(x - 64, y + 54, 8, 10, '#26120a'); rect(x + 56, y + 54, 8, 10, '#26120a');
-  // laptop, gold mug, trophy, papers
-  rect(x + 22, y - 18, 32, 20, '#c3c7cf'); rect(x + 24, y - 16, 28, 16, '#aeb3bd'); rect(x + 18, y + 2, 40, 4, '#9aa0aa');
-  if (boss.pose === 'sit' && !boss.path.length) {
-    ctx.globalAlpha = 0.3 + 0.1 * Math.sin(t / 14);
-    rect(x + 18, y - 22, 40, 3, '#9fd0ff');
+  // the boss's setup: a big monitor with a KPI dashboard and an open laptop; screens light up while the boss is in
+  const on = boss.pose === 'sit' && !boss.path.length;
+  const glow = on ? 0.85 + 0.15 * Math.sin(t / 14) : 1;
+  // monitor (left)
+  rect(x - 70, y - 34, 46, 30, '#15171f');
+  rect(x - 67, y - 31, 40, 23, on ? '#0f2236' : '#23262f');
+  rect(x - 49, y - 4, 4, 5, '#2a2d36'); rect(x - 56, y + 1, 18, 3, '#2a2d36');
+  if (on) {
+    ctx.globalAlpha = glow;
+    [9, 14, 7, 17, 12].forEach((h, i) => rect(x - 64 + i * 5, y - 10 - h, 3, h, i === 3 ? '#e8b84a' : '#5aa9ff')); // bar chart
+    rect(x - 38, y - 28, 9, 2, '#7ad38a'); rect(x - 38, y - 24, 7, 2, '#7ad38a'); rect(x - 38, y - 20, 9, 2, '#f5c542');
+    ctx.globalAlpha = 1;
+    rect(x - 31, y - 7, 2, 1, '#7ad38a'); // power LED
+  }
+  // laptop (right): open lid facing out, keyboard base on the desk
+  rect(x + 22, y - 22, 36, 22, '#2b2e38');
+  rect(x + 24, y - 20, 32, 18, on ? '#16324f' : '#23262f');
+  if (on) {
+    ctx.globalAlpha = glow;
+    rect(x + 27, y - 17, 14, 2, '#9fd0ff'); rect(x + 27, y - 13, 22, 2, '#5aa9ff'); rect(x + 27, y - 9, 18, 2, '#5aa9ff');
+    rect(x + 27, y - 5, 10, 2, '#7ad38a');
     ctx.globalAlpha = 1;
   }
-  if (!(boss.act && boss.act.kind === 'coffee')) { rect(x - 52, y + 4, 10, 12, '#e8b84a'); rect(x - 42, y + 7, 3, 5, '#e8b84a'); }
+  rect(x + 18, y, 44, 5, '#9aa0aa'); rect(x + 20, y + 1, 40, 2, '#7d838e'); rect(x + 35, y + 3, 10, 1, '#5f6570');
+  if (!(boss.act && boss.act.kind === 'coffee')) { rect(x - 68, y + 7, 10, 12, '#e8b84a'); rect(x - 58, y + 10, 3, 5, '#e8b84a'); }
   rect(x - 30, y + 6, 20, 14, '#f4f1ea'); rect(x - 28, y + 9, 14, 1, '#c9c4b8'); rect(x - 28, y + 12, 12, 1, '#c9c4b8');
   rect(x - 4, y - 10, 10, 4, '#e8b84a'); rect(x - 1, y - 6, 4, 8, '#e8b84a'); rect(x - 4, y + 2, 10, 3, '#c9a24a');
   // name plate
