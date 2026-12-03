@@ -185,6 +185,7 @@ function startAct(p, kind, spot, dur, extra = {}) {
 
 function endAct(p, cooldownMs = 8000 + Math.random() * 12000) {
   const act = p.act;
+  if (reportingId === p.id) reportingId = null;
   p.act = null;
   p.cooldown = performance.now() + cooldownMs;
   if (act && act.kind === 'gossip') {
@@ -211,7 +212,7 @@ function beside(q) {
 }
 
 function available(q, now) {
-  return !q.isBoss && !q.act && !q.path.length && now >= (q.cooldown || 0) &&
+  return !q.isBoss && !q.act && !q.pendingReport && !q.path.length && now >= (q.cooldown || 0) &&
     (q.agent.status === 'done' || q.agent.status === 'idle');
 }
 
@@ -233,12 +234,63 @@ function startGossip(p, now) {
   return true;
 }
 
+// ---------- reporting to the boss ----------
+// In front of the boss's desk, then a waiting line outside the glass door.
+const REPORT_SPOTS = [{ x: 470, y: 592 }, { x: 500, y: 592 }, { x: 530, y: 592 }, { x: 446, y: 410 }, { x: 556, y: 410 }, { x: 420, y: 410 }];
+const BOSS_REPLIES = ['good work', 'nice, thanks', 'noted', 'great job', 'ship it', 'well done'];
+let reportingId = null; // only one report at a time
+const reports = loadReports();
+
+function loadReports() {
+  try { return JSON.parse(localStorage.getItem('vo-reports') || '[]').slice(0, 20); } catch { return []; }
+}
+function saveReports() { try { localStorage.setItem('vo-reports', JSON.stringify(reports.slice(0, 20))); } catch { /* private mode */ } }
+
+// Plain text from an agent's markdown reply.
+function cleanText(msg) {
+  return String(msg || '')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1') // links -> their text
+    .replace(/\*\*|__|`|^#+ /gm, '')
+    .replace(/\s+/g, ' ').trim();
+}
+
+// One-line report: the first sentence that says something (skips "Done.", "Yes,", ...).
+function summarize(msg) {
+  const t = cleanText(msg);
+  const sentences = t.match(/[^.!?]+[.!?]*/g) || [];
+  let out = '';
+  for (const part of sentences) {
+    out = (out + ' ' + part.trim()).trim();
+    if (out.length >= 24) break;
+  }
+  return out || 'Task finished.';
+}
+
+function bossAtDesk() { return !boss.act && !boss.path.length && boss.pose === 'sit'; }
+
+function thinkReport(p, act, now) {
+  if (act.phase !== 'there' || act.reported) return;
+  if (reportingId && reportingId !== p.id) return; // someone else is talking to the boss
+  const bossHere = bossAtDesk();
+  if (!bossHere && now - act.arrived < 30000) return; // wait for the boss to get back
+  reportingId = p.id;
+  act.reported = true;
+  say(p, bossHere ? shorten(act.summary, 24) : 'left a note', 3600);
+  if (bossHere) setTimeout(() => say(boss, pick(BOSS_REPLIES), 1800), 2000);
+  reports.unshift({ at: Date.now(), who: deskName(p), team: p.team, title: p.agent.title, text: shorten(cleanText(act.full), 200), note: !bossHere });
+  reports.length = Math.min(reports.length, 20);
+  saveReports();
+  renderInbox();
+  act.until = now + 4200;
+}
+
 function thinkAgent(p, now, wall) {
   const a = p.agent;
   const act = p.act;
   if (act) {
     if (act.phase === 'going' && now - act.started > 25000) return endAct(p); // got stuck
     if (act.kind === 'coffee' && (a.lastActivity !== act.key || a.note)) return endAct(p); // tool finished: back to the desk
+    if (act.kind === 'report') thinkReport(p, act, now);
     if (act.kind === 'gossip') {
       const q = people.get(act.partnerId);
       if (!q || !q.act || q.act.partnerId !== p.id) return endAct(p);
@@ -249,6 +301,12 @@ function thinkAgent(p, now, wall) {
       }
     }
     if (act.phase === 'there' && now > act.until) endAct(p);
+    return;
+  }
+  if (p.pendingReport && a.status === 'done') {
+    const r = p.pendingReport;
+    p.pendingReport = null;
+    startAct(p, 'report', { ...freeSpot(REPORT_SPOTS, p), pose: 'stand' }, Infinity, { summary: summarize(r), full: r });
     return;
   }
   if (p.path.length || now < (p.cooldown || 0)) return;
@@ -311,6 +369,7 @@ function thinkBoss(now) {
     return;
   }
   if (b.path.length || now < b.cooldown) return;
+  if ([...people.values()].some(q => q.pendingReport || (q.act && q.act.kind === 'report'))) return;
   const team = [...people.values()].filter(q => !q.path.length && !q.act);
   if (team.length && Math.random() < 0.75) {
     const q = pick(team);
@@ -337,6 +396,7 @@ function onArrive(p) {
   const now = performance.now();
   act.phase = 'there';
   act.until = now + act.dur;
+  act.arrived = now;
   if (act.line) say(p, act.line, act.gold ? act.dur : Math.min(act.dur, 2600), !!act.gold);
   if (act.kind === 'deliver') {
     const q = people.get(act.targetId);
@@ -375,7 +435,8 @@ function sync(list) {
     if (a.promptAt && a.promptAt !== prevPromptAt && a.lastPrompt) queueDelivery(a.id, a.lastPrompt);
     if (prev !== a.status) {
       if (p.act) endAct(p, 4000); else routeTo(p, homeSpot(p));
-      if (prev === 'working' && a.status === 'done') say(p, 'done!', 2500);
+      if (prev === 'working' && a.status === 'done') { say(p, 'done!', 2500); p.pendingReport = a.lastMessage || 'Task finished.'; }
+      if (a.status !== 'done') p.pendingReport = null;
     }
   }
   for (const id of [...people.keys()]) {
@@ -894,7 +955,7 @@ const tipEl = document.getElementById('tip');
 
 const STATUS_LABEL = { working: 'Working', waiting: 'Needs you', done: 'Finished', idle: 'Idle' };
 const ORDER = { waiting: 0, working: 1, done: 2, idle: 3 };
-const ACT_LABEL = { coffee: 'On a coffee run while the tool runs', gossip: 'Chatting with a teammate', visit: "At a teammate's desk",
+const ACT_LABEL = { report: 'Reporting to the boss', coffee: 'On a coffee run while the tool runs', gossip: 'Chatting with a teammate', visit: "At a teammate's desk",
   stretch: 'Stretching', cooler: 'At the water cooler', break: 'Getting a coffee' };
 
 function ago(ms) {
@@ -910,6 +971,26 @@ function el(tag, cls, txt) {
   if (cls) e.className = cls;
   if (txt != null) e.textContent = txt;
   return e;
+}
+
+const inboxEl = document.getElementById('inbox');
+function renderInbox() {
+  inboxEl.replaceChildren();
+  const head = el('div', 'inbox-head', "Boss's inbox");
+  if (reports.length) {
+    const clear = el('button', 'inbox-clear', 'clear');
+    clear.addEventListener('click', () => { reports.length = 0; saveReports(); renderInbox(); });
+    head.append(clear);
+  }
+  inboxEl.append(head);
+  if (!reports.length) { inboxEl.append(el('div', 'empty', 'No reports yet. Agents report here when they finish a task.')); return; }
+  for (const r of reports.slice(0, 5)) {
+    const row = el('div', 'report ' + r.team);
+    const when = new Date(r.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    row.append(el('div', 'report-top', `${when} · ${r.who}${r.note ? ' (left a note)' : ''}`), el('div', 'report-text', r.text));
+    row.title = r.title || '';
+    inboxEl.append(row);
+  }
 }
 
 function renderPanel() {
@@ -952,7 +1033,7 @@ function renderPanel() {
         card.append(box);
       }
       if (a.lastPrompt) { const l = el('div', 'line'); l.append(el('span', 'who', 'You: '), document.createTextNode(a.lastPrompt)); card.append(l); }
-      if (a.lastMessage) { const l = el('div', 'line'); l.append(el('span', 'who', (team === 'claude' ? 'Claude' : 'Codex') + ': '), document.createTextNode(a.lastMessage)); card.append(l); }
+      if (a.lastMessage) { const l = el('div', 'line'); l.append(el('span', 'who', (team === 'claude' ? 'Claude' : 'Codex') + ': '), document.createTextNode(cleanText(a.lastMessage))); card.append(l); }
       card.addEventListener('click', () => { selectedId = selectedId === a.id ? null : a.id; renderPanel(); });
       listEl.append(card);
     }
@@ -1023,5 +1104,6 @@ async function poll() {
   setTimeout(poll, 2000);
 }
 
+renderInbox();
 poll();
 requestAnimationFrame(render);
