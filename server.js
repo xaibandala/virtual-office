@@ -136,6 +136,41 @@ function projectLabel(cwd) {
   return baseName(cwd);
 }
 
+const INTERN_FRESH_MS = 60 * 1000;   // a finished helper stays this long so it can say goodbye
+const INTERN_STALE_MS = 5 * 60 * 1000; // an unfinished helper with no log writes for this long is treated as gone
+
+// Claude Code helpers (Agent tool): <project>/<session>/subagents/agent-*.jsonl + agent-*.meta.json
+async function claudeInterns(file, now) {
+  const dir = path.join(file.replace(/.jsonl$/, ''), 'subagents');
+  let names;
+  try { names = await fsp.readdir(dir); } catch { return []; }
+  const out = [];
+  for (const n of names) {
+    if (!n.endsWith('.meta.json')) continue;
+    const log = path.join(dir, n.replace(/.meta.json$/, '.jsonl'));
+    let mtime;
+    try { mtime = (await fsp.stat(log)).mtimeMs; } catch { continue; }
+    let meta = {};
+    try { meta = JSON.parse(await fsp.readFile(path.join(dir, n), 'utf8')); } catch { /* half-written */ }
+    const finished = meta.finished === true;
+    const age = now - mtime;
+    if (finished ? age > INTERN_FRESH_MS : age > INTERN_STALE_MS) continue;
+    let tool = '', detail = '';
+    if (!finished) {
+      for (const e of parseLines(await readTail(log, 64 * 1024))) {
+        if (e.type !== 'assistant' || !e.message || !Array.isArray(e.message.content)) continue;
+        for (const c of e.message.content) if (c.type === 'tool_use') { tool = c.name; detail = toolDetail(c.input); }
+      }
+    }
+    out.push({
+      id: 'claude-sub:' + n.replace(/.meta.json$/, ''),
+      role: meta.agentType || 'helper', label: clip(meta.description || '', 60),
+      status: finished ? 'done' : 'working', tool, toolDetail: detail, lastActivity: mtime,
+    });
+  }
+  return out.sort((a, b) => a.id.localeCompare(b.id)).slice(0, 6);
+}
+
 async function parseClaude(file, mtime, now) {
   const entries = parseLines(await readTail(file));
   const a = {
@@ -187,6 +222,7 @@ async function parseClaude(file, mtime, now) {
   if (a.status !== 'working') { a.tool = ''; a.toolDetail = ''; }
   if (a.status === 'working' && a.tool && quietSec > 60) a.note = `${a.tool} has run ${Math.round(quietSec)}s: it may be waiting for your approval`;
   a.project = projectLabel(a.cwd) || path.basename(path.dirname(file));
+  a.interns = await claudeInterns(file, now).catch(() => []);
   if (!a.title) a.title = a.lastPrompt || a.project;
   return finishStatus(a, now);
 }
@@ -209,9 +245,16 @@ async function loadCodexTitles() {
 const codexHeads = new Map(); // file -> { cwd, id }
 async function codexMeta(file) {
   if (codexHeads.has(file)) return codexHeads.get(file);
-  const meta = { cwd: '', id: '' };
-  for (const e of parseLines(await readHead(file))) {
-    if (e.type === 'session_meta' && e.payload) { meta.cwd = e.payload.cwd || meta.cwd; meta.id = e.payload.id || e.payload.session_id || meta.id; }
+  const meta = { cwd: '', id: '', parent: '', role: '' };
+  const head = await readHead(file);
+  // session_meta can be longer than the head we read, so pull the key fields out by pattern too
+  const m = head.match(/"parent_thread_id":"([^"]+)"/); if (m) meta.parent = m[1];
+  const r = head.match(/"subagent":{"(?:other)":"([^"]+)"/) || head.match(/"agent_role":"([^"]+)"/) || head.match(/"agent_nickname":"([^"]+)"/);
+  if (r) meta.role = r[1];
+  const i = head.match(/"type":"session_meta","payload":{[^]*?"id":"([^"]+)"/); if (i) meta.id = i[1];
+  const c = head.match(/"cwd":"((?:[^"\\]|\\.)*)"/); if (c) { try { meta.cwd = JSON.parse('"' + c[1] + '"'); } catch { /* keep */ } }
+  for (const e of parseLines(head)) {
+    if (e.type === 'session_meta' && e.payload) { meta.cwd = e.payload.cwd || meta.cwd; meta.id = e.payload.id || meta.id || e.payload.session_id; meta.parent = e.payload.parent_thread_id || meta.parent; }
     if (e.type === 'turn_context' && e.payload && e.payload.cwd) { meta.cwd = e.payload.cwd; break; }
   }
   codexHeads.set(file, meta);
@@ -220,10 +263,31 @@ async function codexMeta(file) {
 
 async function scanCodex(now) {
   const files = await walk(path.join(CODEX_DIR, 'sessions'), 3, n => n.endsWith('.jsonl'));
-  const recent = (await recentFiles(files, now - ACTIVE_HOURS * 3600e3)).slice(0, MAX_PER_TEAM * 2);
+  const recent = await recentFiles(files, now - ACTIVE_HOURS * 3600e3);
   const titles = await loadCodexTitles();
-  const agents = await Promise.all(recent.map(r => parseCodex(r.file, r.mtime, now, titles).catch(() => null)));
-  return agents.filter(a => a && a.hasConversation).slice(0, MAX_PER_TEAM);
+  const metas = await Promise.all(recent.map(r => codexMeta(r.file).catch(() => ({}))));
+  const mains = [], helpers = [];
+  recent.forEach((r, i) => (metas[i].parent ? helpers : mains).push({ ...r, meta: metas[i] }));
+  const agents = (await Promise.all(mains.slice(0, MAX_PER_TEAM * 2).map(r => parseCodex(r.file, r.mtime, now, titles).catch(() => null))))
+    .filter(a => a && a.hasConversation).slice(0, MAX_PER_TEAM);
+  // helper sessions (guardian reviews, spawned agents) become interns of their parent
+  const byId = new Map(agents.map(a => [a.id.slice('codex:'.length), a]));
+  for (const a of agents) a.interns = [];
+  for (const h of helpers) {
+    const parent = byId.get(h.meta.parent);
+    if (!parent || now - h.mtime > INTERN_STALE_MS) continue;
+    const c = await parseCodex(h.file, h.mtime, now, titles).catch(() => null);
+    if (!c) continue;
+    const working = c.status === 'working' || c.status === 'waiting';
+    if (!working && now - c.lastActivity > INTERN_FRESH_MS) continue;
+    const role = h.meta.role || 'helper';
+    parent.interns.push({
+      id: 'codex-sub:' + (h.meta.id || path.basename(h.file)), role,
+      label: role === 'guardian' ? 'Safety review of an action' : clip(c.title, 60),
+      status: working ? 'working' : 'done', tool: c.tool, toolDetail: c.toolDetail, lastActivity: c.lastActivity,
+    });
+  }
+  return agents;
 }
 
 function codexText(content) {

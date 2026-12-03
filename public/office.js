@@ -41,7 +41,7 @@ const DESK_ROWS = [172, 300];
 const DESK_COLS = { claude: [95, 250, 405], codex: [555, 710, 865] };
 const COUCH = {
   claude: { x: 30, w: 220, seats: [70, 118, 166, 214] },
-  codex: { x: 630, w: 290, seats: [675, 735, 795, 855, 905] },
+  codex: { x: 630, w: 250, seats: [668, 716, 764, 812, 856] },
 };
 const COUCH_SEAT_Y = 520;
 const COFFEE_SPOTS = [{ x: 272, y: 496 }, { x: 298, y: 496 }, { x: 324, y: 496 }];
@@ -88,7 +88,60 @@ const boss = {
   act: null, cooldown: performance.now() + 60000,
 };
 
-function everyone() { return [...people.values(), boss]; }
+const interns = new Map(); // id -> small helper character standing at its parent's desk
+function everyone() { return [...people.values(), boss, ...interns.values()]; }
+
+const INTERN_LOOK = {
+  claude: { shirt: '#f2a383', shirtDark: '#d4846a', collar: '#ffffff', accent: '#d97757' },
+  codex: { shirt: '#3d5068', shirtDark: '#2c3a4e', collar: '#3fb59a', accent: '#3fb59a' },
+};
+const EXIT_X = { claude: -24, codex: W + 24 };
+
+function internSpot(parent, i) {
+  const d = SLOTS[parent.team][parent.slot];
+  // a row in front of the desk (clear of the nameplate, the partition and the parent's "done" spot)
+  const xs = [-36, -8, 20, -50, 34, 6];
+  return { x: d.x + xs[i % xs.length], y: d.y + 80 + (i >= 3 ? 8 : 0), pose: 'stand' };
+}
+
+function internLeave(ip, farewell) {
+  if (ip.leaving) return;
+  ip.leaving = true;
+  if (farewell) say(ip, farewell, 1400);
+  setTimeout(() => routeTo(ip, { x: EXIT_X[ip.team], y: CORRIDOR_Y, pose: 'stand' }), farewell ? 1300 : 0);
+}
+
+function syncInterns(list) {
+  const seen = new Set();
+  for (const a of list) {
+    const parent = people.get(a.id);
+    if (!parent) continue;
+    (a.interns || []).forEach((h, i) => {
+      seen.add(h.id);
+      let ip = interns.get(h.id);
+      if (!ip) {
+        if (h.status === 'done') return; // finished before we ever saw it
+        const look = { ...lookFor(h.id, a.team), ...INTERN_LOOK[a.team], team: a.team };
+        ip = { id: h.id, isIntern: true, scale: 2, team: a.team, parentId: a.id, look, path: [], act: null,
+          t0: Math.random() * 1000, x: EXIT_X[a.team], y: CORRIDOR_Y, pose: 'stand', slotIndex: -1 };
+        interns.set(h.id, ip);
+      }
+      ip.info = h;
+      ip.parentTitle = a.title;
+      ip.agent = { status: h.status === 'working' ? 'working' : 'done', project: a.project };
+      if (ip.leaving) return;
+      if (h.status === 'done') return internLeave(ip, 'done!');
+      if (ip.slotIndex !== i) { ip.slotIndex = i; routeTo(ip, internSpot(parent, i)); }
+    });
+  }
+  for (const ip of interns.values()) if (!seen.has(ip.id)) internLeave(ip, ip.agent && ip.agent.status === 'working' ? 'bye!' : null);
+}
+
+function deskName(p) {
+  if (!p) return '';
+  return (p.team === 'claude' ? 'Claude' : 'Codex') + ' #' + (p.slot + 1);
+}
+function deskNameFor(id) { return deskName(people.get(id)); }
 
 function freeSlot(team) {
   const used = new Set([...people.values()].filter(p => p.team === team).map(p => p.slot));
@@ -278,6 +331,7 @@ setInterval(think, 500);
 
 function onArrive(p) {
   p.pose = p.goal.pose;
+  if (p.isIntern) { if (p.leaving) interns.delete(p.id); return; }
   const act = p.act;
   if (!act || act.phase !== 'going') return;
   const now = performance.now();
@@ -373,73 +427,86 @@ function buildRoom(hour) {
   c.width = W; c.height = H;
   const g = c.getContext('2d');
   const R = (x, y, w, h, col) => { g.fillStyle = col; g.fillRect(x, y, w, h); };
+  const label = (str, x, y, size, col, align = 'center') => {
+    g.font = `bold ${size}px Consolas, monospace`; g.textAlign = align; g.textBaseline = 'middle'; g.fillStyle = col; g.fillText(str, x, y);
+  };
 
-  // wall
-  R(0, 0, W, WALL, '#41455c');
-  R(0, WALL - 10, W, 10, '#2f3245');
+  // wall: dark panels with an accent strip
+  R(0, 0, W, WALL, '#353a4c');
+  for (let x = 0; x < W; x += 60) R(x, 0, 1, WALL - 10, '#3d4357');
+  R(0, WALL - 14, W, 4, '#2b3040');
+  R(0, WALL - 10, W, 10, '#262a38');
+
+  // two windows
   const [sky1, sky2] = skyFor(hour);
   const night = hour < 5 || hour >= 19;
-  for (const wx of [40, 340, 530, 810]) {
-    R(wx - 4, 16, 98, 58, '#2a2d3d');
+  for (const wx of [336, 534]) {
+    R(wx - 4, 16, 98, 58, '#20242f');
     const grd = g.createLinearGradient(0, 20, 0, 70);
     grd.addColorStop(0, sky1); grd.addColorStop(1, sky2);
     g.fillStyle = grd; g.fillRect(wx, 20, 90, 50);
     if (night) for (let i = 0; i < 6; i++) R(wx + ((i * 37 + wx) % 84) + 3, 24 + ((i * 23 + wx) % 40), 2, 2, '#fff8');
     else { R(wx + 14, 38, 26, 6, '#ffffffcc'); R(wx + 20, 33, 14, 6, '#ffffffcc'); }
-    R(wx + 43, 20, 4, 50, '#2a2d3d'); R(wx, 43, 90, 4, '#2a2d3d');
+    R(wx + 43, 20, 4, 50, '#20242f'); R(wx, 43, 90, 4, '#20242f');
   }
+
   // team plaques
-  const plaque = (x, label, col) => {
-    g.fillStyle = '#1e2030'; g.fillRect(x - 74, 30, 148, 30);
-    g.fillStyle = col; g.fillRect(x - 70, 34, 140, 22);
-    g.font = 'bold 13px Consolas, monospace'; g.textAlign = 'center'; g.textBaseline = 'middle';
-    g.fillStyle = '#fff'; g.fillText(label, x, 45);
+  const plaque = (x, str, col) => {
+    R(x - 74, 30, 148, 30, '#1b1e2a');
+    R(x - 70, 34, 140, 22, col);
+    label(str, x, 45, 13, '#fff');
   };
   plaque(250, 'CLAUDE CODE', '#c4664a');
   plaque(710, 'CODEX', '#2d8f78');
 
-  // floors
-  g.save(); g.beginPath(); g.rect(0, WALL, 480, LOUNGE_Y - WALL); g.clip();
-  for (let y = WALL; y < LOUNGE_Y; y += 18) {
-    for (let x = 0; x < 480 + 72; x += 72) {
-      const off = ((y / 18) % 2) * 36;
-      R(x - off, y, 72, 18, ((x + y) / 18) % 3 === 0 ? '#b3855a' : '#bb8d61');
-      R(x - off, y + 17, 72, 1, '#9c7149');
-      R(x - off + 71, y, 1, 18, '#9c7149');
-    }
-  }
-  g.restore();
+  // sprint board frame (stickies are drawn live)
+  R(12, 12, 156, 76, '#8a8f9c');
+  R(15, 15, 150, 70, '#f4f4f0');
+  label('SPRINT BOARD', 90, 21, 8, '#5a6070');
+  ['TO DO', 'DOING', 'DONE'].forEach((h, i) => {
+    label(h, 40 + i * 50, 31, 8, '#2b2f3a');
+    if (i) R(15 + i * 50, 27, 1, 56, '#cfd2d8');
+  });
+  R(20, 36, 140, 1, '#cfd2d8');
+  R(60, 86, 60, 3, '#6d7280'); // marker tray
+
+  // wall TV (dashboard drawn live)
+  R(790, 10, 160, 82, '#0c0d12');
+  R(794, 14, 152, 74, '#0f1d2c');
+
+  // floor: office carpet tiles, warm on the Claude side, cool on the Codex side
   for (let y = WALL; y < LOUNGE_Y; y += 40) {
-    for (let x = 480; x < W; x += 40) {
-      R(x, y, 40, 40, ((x + y) / 40) % 2 ? '#a7b8bd' : '#9fb1b6');
-      R(x, y, 40, 1, '#8ea0a5'); R(x, y, 1, 40, '#8ea0a5');
+    for (let x = 0; x < W; x += 40) {
+      const left = x < 480;
+      const a = left ? ['#5c5966', '#615e6b'] : ['#525c69', '#57616e'];
+      R(x, y, 40, 40, a[(x / 40 + (y - WALL) / 40) % 2]);
+      R(x, y, 40, 1, left ? '#54525e' : '#4b5461');
+      R(x, y, 1, 40, left ? '#54525e' : '#4b5461');
+      if ((x / 40 * 7 + (y - WALL) / 40 * 3) % 5 === 0) R(x + 12, y + 18, 3, 3, left ? '#67646f' : '#5d6774'); // carpet fleck
     }
   }
+  // floor cable trunking along the corridor, in team colours
+  R(0, CORRIDOR_Y + 10, 470, 4, '#3f3d47'); R(0, CORRIDOR_Y + 11, 470, 1, '#c4664a66');
+  R(490, CORRIDOR_Y + 10, 470, 4, '#3a424e'); R(490, CORRIDOR_Y + 11, 470, 1, '#2d8f7866');
+
   // lounge carpet
   R(0, LOUNGE_Y, W, H - LOUNGE_Y, '#3e4766');
   for (let y = LOUNGE_Y; y < H; y += 8) for (let x = (y / 8) % 2 * 8; x < W; x += 16) R(x, y, 2, 2, '#46507355');
   R(0, LOUNGE_Y, W, 4, '#323a55');
-  g.font = 'bold 11px Consolas, monospace'; g.textAlign = 'center'; g.fillStyle = '#ffffff55';
-  g.fillText('LOUNGE', 140, H - 12);
-  g.fillText('LOUNGE', 775, H - 12);
+  label('LOUNGE', 140, H - 12, 11, '#ffffff55');
+  label('LOUNGE', 755, H - 12, 11, '#ffffff55');
 
-  // partition between teams
+  // glass partition between teams
   R(476, WALL, 8, CORRIDOR_Y - WALL - 30, '#8fb3c288');
   R(474, WALL, 2, CORRIDOR_Y - WALL - 30, '#5d7380'); R(484, WALL, 2, CORRIDOR_Y - WALL - 30, '#5d7380');
 
-  // rugs under couches
+  // rugs + couch backs (cushions are drawn per frame so sitters overlap correctly)
   for (const team of ['claude', 'codex']) {
     const { x, w } = COUCH[team];
     R(x - 10, 470, w + 20, 86, team === 'claude' ? '#7a4b3a' : '#2f5f58');
     R(x - 4, 476, w + 8, 74, team === 'claude' ? '#8a5844' : '#376c64');
-  }
-
-  // couches (back part; seat cushions drawn per frame so sitters overlap correctly)
-  for (const team of ['claude', 'codex']) {
-    const cx = COUCH[team].x, w = COUCH[team].w;
-    const base = team === 'claude' ? '#9b4f38' : '#2c4f6b';
-    const hi = team === 'claude' ? '#b8664c' : '#3b6787';
-    R(cx, 470, w, 34, base); R(cx + 4, 474, w - 8, 26, hi);
+    R(x, 470, w, 34, team === 'claude' ? '#9b4f38' : '#2c4f6b');
+    R(x + 4, 474, w - 8, 26, team === 'claude' ? '#b8664c' : '#3b6787');
   }
 
   // coffee bar + water cooler
@@ -447,7 +514,16 @@ function buildRoom(hour) {
   R(266, 412, 34, 30, '#2b2b33'); R(270, 416, 26, 12, '#44444f'); R(278, 432, 10, 8, '#fff');
   R(312, 424, 14, 16, '#e9e3d8'); R(328, 428, 4, 8, '#e9e3d8');
   R(358, 404, 26, 36, '#cfe6f3'); R(362, 396, 18, 10, '#7fc4e8'); R(360, 420, 22, 2, '#9ab');
-  g.font = 'bold 9px Consolas, monospace'; g.fillStyle = '#ffffff99'; g.fillText('COFFEE', 328, 465);
+  label('COFFEE', 328, 465, 9, '#ffffff99');
+
+  // server racks (status lights are drawn live)
+  for (const rx of [898, 928]) {
+    R(rx, 436, 28, 150, '#15171f');
+    R(rx + 2, 438, 24, 146, '#23262f');
+    for (let y = 442; y < 580; y += 9) { R(rx + 4, y, 20, 7, '#2e323d'); R(rx + 5, y + 3, 10, 1, '#1a1c24'); }
+  }
+  R(894, 586, 66, 6, '#101218');
+  label('SERVERS', 928, 430, 8, '#ffffff77');
 
   // boss office: rug, glass walls, high-back chair
   R(410, 428, 182, 168, '#4a2c3a');
@@ -458,8 +534,7 @@ function buildRoom(hour) {
   g.fillRect(406, 424, 5, 172); g.fillRect(591, 424, 5, 172);
   g.fillStyle = '#8fb3c2'; g.fillRect(406, 424, 2, 172); g.fillRect(594, 424, 2, 172);
   R(452, 412, 96, 14, '#2a1f17');
-  g.font = 'bold 10px Consolas, monospace'; g.fillStyle = '#e8b84a'; g.textAlign = 'center';
-  g.fillText(`${BOSS_NAME.toUpperCase()} · BOSS`, 500, 419);
+  label(`${BOSS_NAME.toUpperCase()} · BOSS`, 500, 419, 10, '#e8b84a');
   R(BOSS_DESK.x - 22, BOSS_DESK.y - 50, 44, 48, '#3a1d1d'); R(BOSS_DESK.x - 18, BOSS_DESK.y - 46, 36, 40, '#5a2a2a');
   R(BOSS_DESK.x - 18, BOSS_DESK.y - 46, 36, 4, '#6e3636');
 
@@ -470,54 +545,114 @@ function buildRoom(hour) {
     for (const [dx, dy, s] of [[-10, -14, 12], [2, -18, 12], [-4, -26, 10], [-14, -6, 9], [6, -8, 10]]) g.fillRect(x + dx, y + dy, s, s);
     g.fillStyle = '#56a866'; g.fillRect(x - 2, y - 22, 6, 6); g.fillRect(x - 10, y - 10, 5, 5);
   };
-  plant(20, WALL + 6); plant(940, WALL + 6); plant(470, CORRIDOR_Y - 18); plant(12, 440); plant(942, 440);
-  plant(572, 470);
+  plant(20, WALL + 6); plant(940, WALL + 6); plant(470, CORRIDOR_Y - 18); plant(12, 440); plant(572, 470);
 
-  // desk chairs
+  // mesh office chairs
   for (const team of ['claude', 'codex']) for (const d of SLOTS[team]) drawChair(g, d.x, d.y);
   return c;
 }
 
+// Live wall: sprint board stickies, CI dashboard and rack lights follow the real sessions.
+function drawLiveWall(t) {
+  const agents = data ? data.agents : [];
+  // sprint board: one sticky per session (top stripe = team colour)
+  const cols = { idle: 0, working: 1, waiting: 2, done: 2 };
+  const colour = ['#f7d55c', '#7cc4ff', '#8fe39b'];
+  const filled = [0, 0, 0];
+  for (const a of agents) {
+    const c = cols[a.status] ?? 0;
+    const i = filled[c]++;
+    if (i >= 8) continue;
+    const x = 20 + c * 50 + (i % 4) * 11, y = 40 + Math.floor(i / 4) * 12;
+    rect(x, y, 9, 9, a.status === 'waiting' ? '#ffb347' : colour[c]);
+    rect(x, y, 9, 2, a.team === 'claude' ? '#d97757' : '#2d8f78');
+  }
+  // CI / monitoring dashboard
+  const working = agents.filter(a => a.status === 'working').length;
+  const needs = agents.filter(a => a.status === 'waiting' || a.status === 'done').length;
+  text('CI · main', 800, 22, { size: 9, color: '#8fb3d9', align: 'left' });
+  const ok = !agents.some(a => a.status === 'waiting');
+  text(ok ? '● PASSING' : '● NEEDS YOU', 940, 22, { size: 9, color: ok ? '#4ade80' : '#facc15', align: 'right' });
+  ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 1.5; ctx.beginPath();
+  for (let i = 0; i <= 26; i++) {
+    const x = 800 + i * 5, y = 52 - 10 * Math.abs(Math.sin((i + t / 20) / 3)) - 4 * Math.sin((i * 7 + t / 9) / 5);
+    if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+  }
+  ctx.stroke();
+  for (let i = 0; i < 6; i++) {
+    const h = 6 + ((i * 37 + Math.floor(t / 90)) % 14);
+    rect(938 - i * 6, 66 - h, 4, h, i === 0 ? '#4ade80' : '#1e6f4a');
+  }
+  text(`AGENTS ${working}/${agents.length} BUSY`, 800, 74, { size: 8, color: '#cbd5e1', align: 'left' });
+  text(`${needs} AWAITING YOU`, 800, 83, { size: 8, color: needs ? '#facc15' : '#64748b', align: 'left' });
+  // rack lights: the busier the office, the more they blink
+  const busy = Math.min(1, 0.25 + working * 0.25);
+  for (const rx of [898, 928]) {
+    for (let y = 442, k = 0; y < 580; y += 9, k++) {
+      const lit = (Math.sin(t / (4 + (k % 5)) + k * 1.7 + rx) + 1) / 2 < busy;
+      rect(rx + 18, y + 2, 2, 2, lit ? '#4ade80' : '#14532d');
+      rect(rx + 21, y + 2, 2, 2, (k + Math.floor(t / 30)) % 7 === 0 ? '#f59e0b' : '#3b3f4a');
+    }
+  }
+}
+
 function drawChair(g, x, y) {
-  g.fillStyle = '#2a2c38'; g.fillRect(x - 15, y - 34, 30, 30);
-  g.fillStyle = '#3a3d4d'; g.fillRect(x - 12, y - 31, 24, 24);
+  g.fillStyle = '#1d1f27'; g.fillRect(x - 15, y - 34, 30, 30);
+  g.fillStyle = '#2b2e39'; g.fillRect(x - 12, y - 31, 24, 24);
+  g.fillStyle = '#343846';
+  for (let i = 0; i < 4; i++) g.fillRect(x - 12, y - 29 + i * 6, 24, 1); // mesh
 }
 
 function drawDesk(d, person, t) {
   const { x, y } = d;
-  rect(x - 57, y, 114, 28, '#7a5a40');
-  rect(x - 57, y, 114, 4, '#94704f');
-  rect(x - 57, y + 28, 114, 22, '#5e4430');
-  rect(x - 53, y + 50, 6, 10, '#4a3626'); rect(x + 47, y + 50, 6, 10, '#4a3626');
-  // monitor (seen from behind): glows while the session is working, even if its owner went for coffee
+  const team = d.team;
+  // white desk, grey modesty panel, metal legs
+  rect(x - 57, y, 114, 28, '#dfe2e7');
+  rect(x - 57, y, 114, 3, '#f3f4f6');
+  rect(x - 57, y + 28, 114, 22, '#9aa1ad');
+  rect(x - 57, y + 28, 114, 2, '#848b97');
+  rect(x - 55, y + 50, 4, 10, '#5b6170'); rect(x + 51, y + 50, 4, 10, '#5b6170');
   const status = person ? person.agent.status : null;
   const on = status === 'working' || status === 'waiting';
-  rect(x + 22, y - 22, 34, 24, '#2b2d36');
-  rect(x + 36, y + 2, 6, 6, '#2b2d36');
-  if (on) {
-    const glow = status === 'waiting' ? COLORS.waiting : COLORS.working;
-    ctx.globalAlpha = 0.35 + 0.15 * Math.sin(t / 12);
-    rect(x + 18, y - 26, 42, 4, glow); rect(x + 18, y - 26, 4, 30, glow);
-    ctx.globalAlpha = 1;
+  const glow = status === 'waiting' ? COLORS.waiting : COLORS.working;
+  // dual monitors (seen from behind), glowing while the session works
+  for (const mx of [x - 54, x + 22]) {
+    rect(mx, y - 24, 32, 22, '#22252e');
+    rect(mx + 13, y - 2, 6, 6, '#22252e');
+    rect(mx + 9, y + 3, 14, 2, '#3a3e4a');
+    if (on) {
+      ctx.globalAlpha = 0.35 + 0.15 * Math.sin(t / 12 + mx);
+      rect(mx - 3, y - 27, 38, 3, glow); rect(mx - 3, y - 27, 3, 25, glow); rect(mx + 32, y - 27, 3, 25, glow);
+      ctx.globalAlpha = 1;
+    }
   }
-  // keyboard + mug (the mug leaves with its owner on a coffee run)
-  rect(x - 14, y + 8, 28, 8, '#d9d9df'); rect(x - 12, y + 10, 24, 1, '#b5b5bd'); rect(x - 12, y + 13, 24, 1, '#b5b5bd');
-  const team = d.team;
+  // mechanical keyboard (RGB while typing) + mouse
+  rect(x - 15, y + 8, 30, 9, '#2a2d36');
+  for (let r = 0; r < 2; r++) for (let k = 0; k < 6; k++) {
+    const col = on && status === 'working' ? `hsl(${(k * 50 + r * 30 + t * 4) % 360} 80% 60%)` : '#4a4e5a';
+    rect(x - 13 + k * 5, y + 10 + r * 3, 4, 2, col);
+  }
+  rect(x + 20, y + 10, 5, 7, '#2a2d36');
+  // mug (leaves with its owner on a coffee run)
   const away = person && person.act && (person.act.kind === 'coffee' || person.act.kind === 'break');
   if (!away) {
-    rect(x - 44, y + 4, 10, 12, team === 'claude' ? '#f3e3d3' : '#cfe8e1');
-    rect(x - 34, y + 7, 3, 5, team === 'claude' ? '#f3e3d3' : '#cfe8e1');
+    rect(x - 34, y + 6, 8, 10, team === 'claude' ? '#d97757' : '#2d8f78');
+    rect(x - 26, y + 8, 2, 5, team === 'claude' ? '#d97757' : '#2d8f78');
   }
   if (on && status === 'working' && !away) {
     ctx.globalAlpha = 0.5;
     const s = (t / 6) % 12;
-    rect(x - 41, y - s, 2, 4, '#fff'); rect(x - 38, y - ((s + 6) % 12), 2, 4, '#fff');
+    rect(x - 32, y + 2 - s, 2, 4, '#fff'); rect(x - 29, y + 2 - ((s + 6) % 12), 2, 4, '#fff');
     ctx.globalAlpha = 1;
   }
+  // PC tower under the desk with a status light
+  rect(x + 30, y + 31, 16, 19, '#2b2e38');
+  rect(x + 32, y + 33, 12, 1, '#3d414d'); rect(x + 32, y + 36, 12, 1, '#3d414d');
+  rect(x + 40, y + 44, 3, 3, !person ? '#3b3f4a' : on ? (Math.floor(t / 10) % 2 ? glow : '#1e3a5f') : '#4ade80');
   // name plate
   if (person) {
-    rect(x - 46, y + 32, 92, 14, '#2a1f17');
-    text(shorten(person.agent.project, 13), x, y + 39.5, { size: 10, color: team === 'claude' ? '#ffc9b3' : '#b8f0e2' });
+    rect(x - 50, y + 33, 76, 13, '#2a2d38');
+    text(deskName(person), x - 12, y + 39.5, { size: 10, color: team === 'claude' ? '#ffc9b3' : '#b8f0e2' });
   }
 }
 
@@ -544,12 +679,12 @@ function drawBossDesk(t) {
 
 // ---------- people ----------
 function drawPerson(p, t) {
-  const S = 3, L = p.look;
+  const S = p.scale || 3, L = p.look;
   const pose = p.path.length ? 'walk' : p.pose;
   const frame = Math.floor((t + p.t0) / 8) % 4;
   const bob = pose === 'walk' && frame % 2 ? -1 : 0;
-  const ox = Math.round(p.x - 15);
-  const oy = Math.round(p.y - (pose === 'couch' ? 42 : 48) + bob);
+  const ox = Math.round(p.x - 5 * S);
+  const oy = Math.round(p.y - (pose === 'couch' ? 14 : 16) * S + bob);
   const px = (ux, uy, w, h, c) => rect(ox + ux * S, oy + uy * S, w * S, h * S, c);
   const status = p.agent.status;
   const asleep = status === 'idle' && pose === 'couch';
@@ -559,11 +694,11 @@ function drawPerson(p, t) {
   if (p.id === selectedId || p.id === hoverId) {
     ctx.globalAlpha = p.id === selectedId ? 0.55 + 0.25 * Math.sin(t / 10) : 0.35;
     ctx.fillStyle = L.accent;
-    ctx.beginPath(); ctx.ellipse(p.x, p.y + 1, 20, 6, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(p.x, p.y + 1, 7 * S, 2 * S, 0, 0, Math.PI * 2); ctx.fill();
     ctx.globalAlpha = 1;
   } else if (pose !== 'sit') {
     ctx.fillStyle = 'rgba(0,0,0,.22)';
-    ctx.beginPath(); ctx.ellipse(p.x, p.y + 1, 14, 4, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(p.x, p.y + 1, 5 * S, 1.4 * S, 0, 0, Math.PI * 2); ctx.fill();
   }
 
   // legs
@@ -579,6 +714,7 @@ function drawPerson(p, t) {
   px(1, 6, 8, 5, L.shirt);
   px(3, 6, 4, 1, L.collar);
   if (L.team === 'codex') px(1, 8, 8, 1, L.collar);
+  if (p.isIntern) { px(5, 6, 0.5, 2, '#ffd84a'); px(5, 8, 1.5, 1.5, '#ffd84a'); } // lanyard + visitor badge
   if (p.isBoss) { px(4.5, 6, 1, 4, '#c0392b'); px(2, 7, 1, 3, '#2c3350'); px(7, 7, 1, 3, '#2c3350'); }
   // arms
   const typing = pose === 'sit' && (status === 'working' || (p.isBoss && Math.floor((t + 300) / 240) % 2 === 0));
@@ -626,7 +762,7 @@ function drawPerson(p, t) {
   if (status === 'done' || p.isBoss) { px(4 + hx, 4.6, 2, 0.4, '#8a4a3a'); px(3.6 + hx, 4.3, 0.4, 0.4, '#8a4a3a'); px(6 + hx, 4.3, 0.4, 0.4, '#8a4a3a'); }
   else px(4 + hx, 4.6, 2, 0.34, '#8a4a3a');
 
-  p.hit = { x: ox - 4, y: oy - 4, w: 38, h: (pose === 'sit' ? 40 : 54) };
+  p.hit = { x: ox - 4, y: oy - 4, w: 10 * S + 8, h: (pose === 'sit' ? 13 : 18) * S };
 }
 
 function bubble(p, top, label, border, bounce = 0, fill = '#ffffff', color = '#222') {
@@ -640,12 +776,27 @@ function bubble(p, top, label, border, bounce = 0, fill = '#ffffff', color = '#2
 
 function drawBubble(p, t) {
   const pose = p.path.length ? 'walk' : p.pose;
-  const top = p.y - (pose === 'couch' ? 42 : 48) - (p.isBoss ? 14 : 10);
+  const S = p.scale || 3;
+  const top = p.y - (pose === 'couch' ? 14 : 16) * S - (p.isBoss ? 14 : 10);
   if (p.say && performance.now() < p.sayUntil) {
     const len = p.sayGold ? 22 : 18;
     return bubble(p, top, shorten(p.say, len), p.sayGold ? '#e8b84a' : '#9aa0b5', 0, p.sayGold ? '#fff6dd' : '#ffffff');
   }
   if (p.isBoss || pose === 'walk') return;
+  if (p.isIntern) {
+    if (p.info && p.info.status === 'working' && p.info.tool) {
+      // small bubbles, staggered so neighbours don't cover each other
+      const label = shorten(p.info.tool, 9);
+      ctx.font = 'bold 9px Consolas, monospace';
+      const w = ctx.measureText(label).width + 8, h = 13;
+      const by = top + 6 - h - ((p.slotIndex || 0) % 2) * 15;
+      const bx = Math.max(2, Math.min(W - w - 2, p.x - w / 2));
+      roundRect(bx, by, w, h, 4, '#ffffff', COLORS.working);
+      rect(p.x - 2, by + h, 4, 2, '#ffffff');
+      text(label, bx + w / 2, by + h / 2 + 0.5, { size: 9, color: '#222' });
+    }
+    return;
+  }
   const a = p.agent;
   if (a.status === 'idle') {
     if (pose !== 'couch') return;
@@ -692,6 +843,7 @@ function render() {
   const hour = new Date().getHours();
   if (!roomCanvas || hour !== roomHour) { roomCanvas = buildRoom(hour); roomHour = hour; }
   ctx.drawImage(roomCanvas, 0, 0);
+  drawLiveWall(tick);
 
   // wall clock
   const now = new Date();
@@ -788,10 +940,17 @@ function renderPanel() {
       top.append(el('div', 'title', a.title), el('div', 'ago', ago(a.lastActivity)));
       card.append(top);
       const meta = el('div', 'meta');
-      meta.append(el('span', 'badge ' + a.status, STATUS_LABEL[a.status]), document.createTextNode(`  ${a.project}${a.model ? ' · ' + a.model : ''}`));
+      meta.append(el('span', 'badge ' + a.status, STATUS_LABEL[a.status]), document.createTextNode(`  ${deskNameFor(a.id)} · ${a.project}${a.model ? ' · ' + a.model : ''}`));
       card.append(meta);
       if (a.status === 'working') card.append(el('div', 'doing', a.tool ? `Using ${a.tool}${a.toolDetail ? ': ' + a.toolDetail : ''}` : 'Thinking…'));
       if (a.note) card.append(el('div', 'note', a.note));
+      const helpers = (a.interns || []).filter(h => h.status === 'working');
+      if (helpers.length) {
+        const box = el('div', 'helpers');
+        box.append(el('div', 'who', `Helpers working (${helpers.length})`));
+        for (const h of helpers) box.append(el('div', 'helper', `${h.role}${h.label ? ': ' + h.label : ''}${h.tool ? ' · ' + h.tool : ''}`));
+        card.append(box);
+      }
       if (a.lastPrompt) { const l = el('div', 'line'); l.append(el('span', 'who', 'You: '), document.createTextNode(a.lastPrompt)); card.append(l); }
       if (a.lastMessage) { const l = el('div', 'line'); l.append(el('span', 'who', (team === 'claude' ? 'Claude' : 'Codex') + ': '), document.createTextNode(a.lastMessage)); card.append(l); }
       card.addEventListener('click', () => { selectedId = selectedId === a.id ? null : a.id; renderPanel(); });
@@ -824,9 +983,14 @@ canvas.addEventListener('mousemove', ev => {
   if (!p) { tipEl.hidden = true; return; }
   if (p.isBoss) {
     tipEl.replaceChildren(el('b', null, BOSS_NAME), el('div', 'muted', 'The Boss'));
+  } else if (p.isIntern) {
+    const h = p.info || {};
+    tipEl.replaceChildren(el('b', null, `${h.role || 'helper'} (helper)`), el('div', 'muted', `Working for ${deskNameFor(p.parentId)}: ${p.parentTitle || ''}`));
+    if (h.label) tipEl.append(el('div', null, h.label));
+    if (h.tool) tipEl.append(el('div', 'muted', `${h.tool}${h.toolDetail ? ': ' + h.toolDetail : ''}`));
   } else {
     const a = p.agent;
-    tipEl.replaceChildren(el('b', null, a.title), el('div', 'muted', `${a.team === 'claude' ? 'Claude Code' : 'Codex'} · ${a.project} · ${STATUS_LABEL[a.status]}`));
+    tipEl.replaceChildren(el('b', null, a.title), el('div', 'muted', `${deskName(p)} · ${a.project} · ${STATUS_LABEL[a.status]}`));
     if (a.status === 'working') tipEl.append(el('div', null, a.tool ? `${a.tool}${a.toolDetail ? ': ' + a.toolDetail : ''}` : 'Thinking…'));
     if (p.act && ACT_LABEL[p.act.kind]) tipEl.append(el('div', 'muted', ACT_LABEL[p.act.kind]));
   }
@@ -851,6 +1015,7 @@ async function poll() {
     data = await r.json();
     lastFetchOk = true;
     sync(data.agents);
+    syncInterns(data.agents);
     renderPanel();
   } catch {
     lastFetchOk = false;

@@ -14,6 +14,13 @@ Office life on top of that:
 - **Desk visits and stretches**: working agents now and then drop by a teammate's desk or stand up to stretch.
 - **The boss**: `xai` works in the glass corner office. Every time you send a prompt to a Claude Code or Codex session, the boss walks to that agent's desk and hands it over in a gold speech bubble showing the start of your prompt, and the agent answers "on it!". Several prompts in a row are delivered one after another. When there's nothing to deliver, the boss does a random floor round every 3-5 minutes ("ETA?", "nice work!", "wake up!") in a plain bubble. Change `BOSS_NAME` in `public/office.js` to rename.
 
+**Interns (helper agents).** When a session sends out helpers, each one walks in as a small intern with a yellow visitor badge, stands in front of its parent's desk with a bubble showing its current tool, then says "done!" and walks out when it finishes. Hover an intern to see what it's working on; the parent's card in the side panel lists its working helpers.
+
+- Claude Code: subagents from the Agent tool (`~/.claude/projects/<project>/<session>/subagents/`).
+- Codex: helper sessions that name a parent thread, such as guardian safety reviews and spawned agents.
+
+**Desks and decor.** Desks are named by team and number (Claude #1, Codex #2, ...); the side panel shows each one's project folder. The room is an IT office: dual monitors that glow while an agent works, RGB keyboards, PC towers, server racks, a live sprint board (one sticky per session: To do = idle, Doing = working, Done = finished) and a wall TV dashboard showing how many agents are busy and how many are waiting on you.
+
 The side panel lists every session with its project, model, current tool, your last prompt and the agent's last reply. The browser tab shows how many agents are waiting on you.
 
 ## Run
