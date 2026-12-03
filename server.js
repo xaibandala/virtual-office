@@ -433,7 +433,7 @@ async function snapshot() {
   if (cache.data && now - cache.at < 1500) return cache.data;
   const [claude, codex] = await Promise.all([scanClaude(now), scanCodex(now)]);
   const data = {
-    now, idleMinutes: IDLE_MINUTES, activeHours: ACTIVE_HOURS, boss: BOSS, tools: detectTools(),
+    now, idleMinutes: IDLE_MINUTES, activeHours: ACTIVE_HOURS, boss: BOSS, tools: detectTools(), platform: process.platform,
     sources: { claude: fs.existsSync(CLAUDE_DIR), codex: fs.existsSync(path.join(CODEX_DIR, 'sessions')) },
     agents: [...claude, ...codex],
   };

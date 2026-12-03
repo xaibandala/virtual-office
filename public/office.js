@@ -437,6 +437,8 @@ function sync(list) {
       if (p.act) endAct(p, 4000); else routeTo(p, homeSpot(p));
       if (prev === 'working' && a.status === 'done') { say(p, 'done!', 2500); p.pendingReport = a.lastMessage || 'Task finished.'; }
       if (a.status !== 'done') p.pendingReport = null;
+      if (prev === 'working' && a.status === 'done') alertUser('done', p);
+      if (a.status === 'waiting') alertUser('waiting', p);
     }
   }
   for (const id of [...people.keys()]) {
@@ -973,6 +975,81 @@ function el(tag, cls, txt) {
   return e;
 }
 
+// ---------- alerts ----------
+const prefs = (() => { try { return { notify: false, sound: false, ...JSON.parse(localStorage.getItem('vo-prefs') || '{}') }; } catch { return { notify: false, sound: false }; } })();
+const savePrefs = () => { try { localStorage.setItem('vo-prefs', JSON.stringify(prefs)); } catch { /* private mode */ } };
+const optNotify = document.getElementById('opt-notify');
+const optSound = document.getElementById('opt-sound');
+const alertMsg = document.getElementById('alert-msg');
+let audio = null;
+
+function canNotify() { return 'Notification' in window && Notification.permission === 'granted'; }
+optNotify.checked = prefs.notify && canNotify();
+optSound.checked = prefs.sound;
+
+optNotify.addEventListener('change', async () => {
+  alertMsg.textContent = '';
+  if (optNotify.checked && 'Notification' in window && Notification.permission !== 'granted') {
+    const answer = await Notification.requestPermission();
+    if (answer !== 'granted') {
+      optNotify.checked = false;
+      alertMsg.textContent = 'Notifications are blocked for this page in your browser settings.';
+    }
+  }
+  if (optNotify.checked && !('Notification' in window)) { optNotify.checked = false; alertMsg.textContent = 'This browser has no notifications.'; }
+  prefs.notify = optNotify.checked; savePrefs();
+});
+optSound.addEventListener('change', () => {
+  prefs.sound = optSound.checked; savePrefs();
+  if (prefs.sound) chime('done'); // also unlocks audio, which browsers only allow after a click
+});
+
+// Short synthesized chime: rising for "finished", two beeps for "needs you".
+function chime(kind) {
+  try {
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    if (audio.state === 'suspended') audio.resume();
+    const notes = kind === 'waiting' ? [[880, 0], [880, 0.22]] : [[660, 0], [880, 0.14]];
+    for (const [freq, at] of notes) {
+      const o = audio.createOscillator(), g = audio.createGain();
+      o.type = 'sine'; o.frequency.value = freq;
+      const t = audio.currentTime + at;
+      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.18, t + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.25);
+      o.connect(g).connect(audio.destination); o.start(t); o.stop(t + 0.3);
+    }
+  } catch { /* no audio */ }
+}
+
+function alertUser(kind, p) {
+  const a = p.agent;
+  if (prefs.sound) chime(kind);
+  if (!prefs.notify || !canNotify() || (!document.hidden && document.hasFocus())) return;
+  const title = kind === 'waiting' ? `${deskName(p)} needs your approval` : `${deskName(p)} finished`;
+  const body = kind === 'waiting' ? (a.note || a.title) : `${a.title}: ${summarize(a.lastMessage)}`;
+  try {
+    const n = new Notification(title, { body: shorten(body, 180), tag: p.id });
+    n.onclick = () => { window.focus(); selectedId = p.id; renderPanel(); n.close(); };
+  } catch { /* some browsers only allow notifications from a service worker */ }
+}
+
+// ---------- resume command ----------
+function resumeCommand(a) {
+  const id = a.id.slice(a.id.indexOf(':') + 1);
+  const cmd = a.team === 'claude' ? `claude --resume ${id}` : `codex resume ${id}`;
+  if (!a.cwd) return cmd;
+  if (data && data.platform === 'win32') return `cd "${a.cwd}"; ${cmd}`; // PowerShell / Windows Terminal
+  return `cd '${a.cwd.replace(/'/g, `'\\''`)}' && ${cmd}`;
+}
+let copied = { id: null, until: 0 };
+async function copyResume(a) {
+  const text = resumeCommand(a);
+  try { await navigator.clipboard.writeText(text); }
+  catch { window.prompt('Copy this command:', text); return; }
+  copied = { id: a.id, until: Date.now() + 1800 };
+  renderPanel();
+  setTimeout(renderPanel, 1900);
+}
+
 const inboxEl = document.getElementById('inbox');
 function renderInbox() {
   inboxEl.replaceChildren();
@@ -1034,6 +1111,10 @@ function renderPanel() {
       }
       if (a.lastPrompt) { const l = el('div', 'line'); l.append(el('span', 'who', 'You: '), document.createTextNode(a.lastPrompt)); card.append(l); }
       if (a.lastMessage) { const l = el('div', 'line'); l.append(el('span', 'who', (team === 'claude' ? 'Claude' : 'Codex') + ': '), document.createTextNode(cleanText(a.lastMessage))); card.append(l); }
+      const btn = el('button', 'resume', copied.id === a.id && Date.now() < copied.until ? 'Copied!' : 'Copy resume command');
+      btn.title = resumeCommand(a);
+      btn.addEventListener('click', ev => { ev.stopPropagation(); copyResume(a); });
+      card.append(btn);
       card.addEventListener('click', () => { selectedId = selectedId === a.id ? null : a.id; renderPanel(); });
       listEl.append(card);
     }

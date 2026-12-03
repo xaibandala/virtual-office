@@ -25,6 +25,15 @@ Office life on top of that:
 
 The side panel lists every session with its project, model, current tool, your last prompt and the agent's last reply. The browser tab shows how many agents are waiting on you.
 
+**Alerts.** Tick **Desktop alerts** at the top of the side panel to get a notification when an agent finishes ("Claude #1 finished: ...") or needs your approval, while the office tab is in the background; your browser asks for permission once. Tick **Sound** for a short chime on the same events, even when the tab is open. Both choices are remembered.
+
+**Resume a session.** Each card has a **Copy resume command** button. It copies the command that reopens that session in a terminal, in its project folder:
+
+- Claude Code: `cd "<project>"; claude --resume <session id>`
+- Codex: `cd "<project>"; codex resume <session id>`
+
+On Windows the command is written for PowerShell / Windows Terminal; on macOS and Linux it uses `cd '<project>' && ...`.
+
 ## Install on any laptop or PC
 
 The office reads the Claude Code and Codex sessions of whoever is signed in on that computer, from their own home folder. Nothing to configure.
