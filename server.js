@@ -171,8 +171,39 @@ async function claudeInterns(file, now) {
   return out.sort((a, b) => a.id.localeCompare(b.id)).slice(0, 6);
 }
 
+// Reads the useful entries at the end of a log. Some single lines are over 1 MB (saved request
+// data), so when the last TAIL_BYTES hold no conversation entry we read further back, up to
+// MAX_TAIL_BYTES. Results are cached until the file changes, so an unchanged log is not re-read.
+const MAX_TAIL_BYTES = 8 * 1024 * 1024;
+const entryCache = new Map(); // file -> { size, mtime, entries }
+async function readEntries(file, keep, isConversation) {
+  const st = await fsp.stat(file);
+  const hit = entryCache.get(file);
+  if (hit && hit.size === st.size && hit.mtime === st.mtimeMs) return hit.entries;
+  let bytes = TAIL_BYTES, entries;
+  for (;;) {
+    entries = parseLines(await readTail(file, bytes)).filter(keep);
+    if (entries.some(isConversation) || bytes >= st.size || bytes >= MAX_TAIL_BYTES) break;
+    bytes *= 4;
+  }
+  entryCache.set(file, { size: st.size, mtime: st.mtimeMs, entries });
+  return entries;
+}
+
+const CLAUDE_KEEP = new Set(['user', 'assistant', 'ai-title', 'custom-title', 'last-prompt']);
+const claudeKeep = e => CLAUDE_KEEP.has(e.type) || (e.type === 'system' && e.subtype === 'turn_duration');
+const claudeIsConversation = e => (e.type === 'user' || e.type === 'assistant') && !e.isSidechain;
+
+// Claude Code writes a turn_duration entry when a turn ends. Once any session on this computer
+// has shown one, this Claude Code install writes them, so every session is judged by them; an
+// install without them falls back to "quiet for a while".
+const turnMarkerFiles = { has: () => turnMarkersSeen, add: () => { turnMarkersSeen = true; } };
+let turnMarkersSeen = false;
+const TEXT_DONE_SEC = 90; // with turn markers: only an unmarked, interrupted turn needs this
+const TEXT_DONE_SEC_NO_MARKERS = 20;
+
 async function parseClaude(file, mtime, now) {
-  const entries = parseLines(await readTail(file));
+  const entries = await readEntries(file, claudeKeep, claudeIsConversation);
   const a = {
     id: 'claude:' + path.basename(file, '.jsonl'),
     team: 'claude',
@@ -190,7 +221,7 @@ async function parseClaude(file, mtime, now) {
     if (e.type === 'custom-title' && e.customTitle) a.title = e.customTitle;
     if (e.type === 'last-prompt' && e.lastPrompt) a.lastPrompt = clip(e.lastPrompt);
     if (e.isSidechain) continue;
-    if (e.type === 'system' && e.subtype === 'turn_duration') { last = { kind: 'turnEnd', ts: e.timestamp }; continue; }
+    if (e.type === 'system' && e.subtype === 'turn_duration') { turnMarkerFiles.add(file); last = { kind: 'turnEnd', ts: e.timestamp }; continue; }
     if (e.type !== 'user' && e.type !== 'assistant') continue;
     const msg = e.message || {};
     const content = typeof msg.content === 'string' ? [{ type: 'text', text: msg.content }] : (msg.content || []);
@@ -218,7 +249,12 @@ async function parseClaude(file, mtime, now) {
   if (!last || last.kind === 'turnEnd') a.status = 'done';
   else if (last.kind === 'tool') a.status = 'working';
   else if (last.kind === 'prompt' || last.kind === 'toolResult') { a.status = 'working'; a.tool = ''; a.toolDetail = ''; }
-  else if (last.kind === 'text') a.status = quietSec > 15 ? 'done' : 'working';
+  // Text with no turn-end marker after it: Claude often writes a line, then thinks for a while
+  // before its next step, so a short pause does not mean the turn is over.
+  else if (last.kind === 'text') {
+    const limit = turnMarkerFiles.has(file) ? TEXT_DONE_SEC : TEXT_DONE_SEC_NO_MARKERS;
+    a.status = quietSec > limit ? 'done' : 'working';
+  }
   if (a.status !== 'working') { a.tool = ''; a.toolDetail = ''; }
   if (a.status === 'working' && a.tool && quietSec > 60) a.note = `${a.tool} has run ${Math.round(quietSec)}s: it may be waiting for your approval`;
   a.project = projectLabel(a.cwd) || path.basename(path.dirname(file));
@@ -290,6 +326,10 @@ async function scanCodex(now) {
   return agents;
 }
 
+const codexKeep = e => e.type === 'event_msg' || e.type === 'response_item' || e.type === 'turn_context';
+const codexIsConversation = e => (e.type === 'event_msg' && /^task_(started|complete)$/.test((e.payload || {}).type || '')) ||
+  (e.type === 'response_item' && (e.payload || {}).type === 'message');
+
 function codexText(content) {
   if (!Array.isArray(content)) return '';
   return content.map(c => c.text || '').join(' ').trim();
@@ -297,7 +337,7 @@ function codexText(content) {
 
 async function parseCodex(file, mtime, now, titles) {
   const meta = await codexMeta(file);
-  const entries = parseLines(await readTail(file));
+  const entries = await readEntries(file, codexKeep, codexIsConversation);
   const idFromName = (path.basename(file).match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/) || [])[1];
   const id = meta.id || idFromName || path.basename(file);
   const a = {
