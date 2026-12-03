@@ -344,6 +344,47 @@ async function parseCodex(file, mtime, now, titles) {
   return finishStatus(a, now);
 }
 
+// ---------- who is the boss, and what is on this computer ----------
+
+// The boss is whoever runs the office: BOSS_NAME if set, else the first part of the login name
+// ("xai.bandala" -> "xai").
+function bossName() {
+  if (process.env.BOSS_NAME) return process.env.BOSS_NAME.trim().slice(0, 12);
+  try {
+    const user = os.userInfo().username || '';
+    return (user.split(/[.\s_@-]/)[0] || user).slice(0, 12) || 'boss';
+  } catch { return 'boss'; }
+}
+const BOSS = bossName();
+
+// Where AI coding tools keep their data on Windows, macOS and Linux.
+const APPDATA = process.env.APPDATA || (process.platform === 'darwin'
+  ? path.join(HOME, 'Library', 'Application Support') : path.join(HOME, '.config'));
+const VSCODE_STORAGE = path.join(APPDATA, 'Code', 'User', 'globalStorage');
+const TOOLS = [
+  { name: 'Claude Code', supported: true, paths: [CLAUDE_DIR] },
+  { name: 'Codex', supported: true, paths: [path.join(CODEX_DIR, 'sessions')] },
+  { name: 'GitHub Copilot CLI', paths: [path.join(HOME, '.copilot')] },
+  { name: 'GitHub Copilot Chat (VS Code)', paths: [path.join(VSCODE_STORAGE, 'github.copilot-chat')] },
+  { name: 'Gemini CLI', paths: [path.join(HOME, '.gemini')] },
+  { name: 'Cursor', paths: [path.join(HOME, '.cursor'), path.join(APPDATA, 'Cursor')] },
+  { name: 'Windsurf', paths: [path.join(HOME, '.codeium', 'windsurf'), path.join(APPDATA, 'Windsurf')] },
+  { name: 'Cline', paths: [path.join(VSCODE_STORAGE, 'saoudrizwan.claude-dev')] },
+  { name: 'Roo Code', paths: [path.join(VSCODE_STORAGE, 'rooveterinaryinc.roo-cline')] },
+  { name: 'Continue', paths: [path.join(HOME, '.continue')] },
+  { name: 'OpenCode', paths: [path.join(HOME, '.local', 'share', 'opencode'), path.join(HOME, '.config', 'opencode')] },
+  { name: 'Aider', paths: [path.join(HOME, '.aider.conf.yml'), path.join(HOME, '.aider')] },
+  { name: 'Amazon Q', paths: [path.join(HOME, '.aws', 'amazonq')] },
+];
+
+let toolCache = { at: 0, list: [] };
+function detectTools() {
+  if (Date.now() - toolCache.at < 5 * 60 * 1000 && toolCache.list.length) return toolCache.list;
+  const list = TOOLS.map(t => ({ name: t.name, supported: !!t.supported, found: t.paths.some(p => fs.existsSync(p)) }));
+  toolCache = { at: Date.now(), list };
+  return list;
+}
+
 // ---------- snapshot + HTTP ----------
 
 let cache = { at: 0, data: null };
@@ -352,7 +393,7 @@ async function snapshot() {
   if (cache.data && now - cache.at < 1500) return cache.data;
   const [claude, codex] = await Promise.all([scanClaude(now), scanCodex(now)]);
   const data = {
-    now, idleMinutes: IDLE_MINUTES, activeHours: ACTIVE_HOURS,
+    now, idleMinutes: IDLE_MINUTES, activeHours: ACTIVE_HOURS, boss: BOSS, tools: detectTools(),
     sources: { claude: fs.existsSync(CLAUDE_DIR), codex: fs.existsSync(path.join(CODEX_DIR, 'sessions')) },
     agents: [...claude, ...codex],
   };
@@ -385,8 +426,22 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+server.on('error', err => {
+  if (err.code === 'EADDRINUSE') {
+    console.log(`Port ${PORT} is already in use: the office is probably already running at http://${HOST}:${PORT}`);
+    console.log('To run a second copy, pick another port, e.g. PORT=4400.');
+    process.exit(0);
+  }
+  throw err;
+});
+
 server.listen(PORT, HOST, () => {
   console.log(`Virtual Office is open at http://${HOST}:${PORT}`);
-  console.log(`  Claude Code logs: ${CLAUDE_DIR}`);
-  console.log(`  Codex logs:       ${path.join(CODEX_DIR, 'sessions')}`);
+  console.log(`  Boss: ${BOSS}${process.env.BOSS_NAME ? '' : ' (from your login name; set BOSS_NAME to change it)'}`);
+  console.log('  AI tools on this computer:');
+  for (const t of detectTools()) {
+    if (!t.found) continue;
+    console.log(`    ${t.supported ? '[shown]   ' : '[not yet] '}${t.name}`);
+  }
+  if (!detectTools().some(t => t.found && t.supported)) console.log('    No Claude Code or Codex sessions found yet: desks stay empty until you use one.');
 });

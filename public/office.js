@@ -17,7 +17,7 @@ const COLORS = {
 const SKIN = ['#f1c7a5', '#e0a880', '#c68a5f', '#9c6644', '#6f4a33', '#f6d8c0'];
 const HAIR = ['#2b1d14', '#5a3a22', '#a0622d', '#d9b26a', '#1c1c24', '#8c8c99', '#7a2e2e', '#3d2a52'];
 
-const BOSS_NAME = 'xai';
+let BOSS_NAME = 'boss'; // replaced by the server's answer (login name or BOSS_NAME)
 
 const SAY = {
   gossip: ['lunch?', 'did u see that PR?', 'lol', 'standup in 5', 'coffee later?', 'who broke prod?', 'TGIF!',
@@ -1039,9 +1039,14 @@ function renderPanel() {
     }
   }
   listEl.scrollTop = scroll;
+  const found = (data.tools || []).filter(t => t.found);
+  const shown = found.filter(t => t.supported).map(t => t.name);
+  const other = found.filter(t => !t.supported).map(t => t.name);
+  const toolsLine = el('div', 'tools');
+  toolsLine.textContent = `On this computer: ${shown.length ? shown.join(', ') + ' (shown)' : 'no Claude Code or Codex yet'}${other.length ? '. Also found, not shown yet: ' + other.join(', ') : ''}.`;
   footEl.replaceChildren(
     document.createTextNode('Reads '), el('code', null, '~/.claude/projects'), document.createTextNode(' and '),
-    el('code', null, '~/.codex/sessions'), document.createTextNode(` on this computer only. Sessions from the last ${data.activeHours}h; idle after ${data.idleMinutes} min.`));
+    el('code', null, '~/.codex/sessions'), document.createTextNode(` on this computer only. Sessions from the last ${data.activeHours}h; idle after ${data.idleMinutes} min.`), toolsLine);
 }
 
 // ---------- interaction ----------
@@ -1095,6 +1100,12 @@ async function poll() {
     if (!r.ok) throw new Error(r.status);
     data = await r.json();
     lastFetchOk = true;
+    if (data.boss && data.boss !== BOSS_NAME) {
+      BOSS_NAME = data.boss;
+      boss.agent.title = BOSS_NAME;
+      roomCanvas = null; // redraw the office sign with the new name
+      document.getElementById('boss-name').textContent = BOSS_NAME;
+    }
     sync(data.agents);
     syncInterns(data.agents);
     renderPanel();

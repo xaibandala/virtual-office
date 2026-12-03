@@ -12,7 +12,7 @@ Office life on top of that:
 - **Coffee runs**: when a tool has been running for 20+ seconds, the agent walks to the coffee bar (its monitor keeps glowing) and heads back as soon as the tool finishes.
 - **Gossip**: finished agents chat with teammates in the corridor or at the water cooler, with speech bubbles.
 - **Desk visits and stretches**: working agents now and then drop by a teammate's desk or stand up to stretch.
-- **The boss**: `xai` works in the glass corner office. Every time you send a prompt to a Claude Code or Codex session, the boss walks to that agent's desk and hands it over in a gold speech bubble showing the start of your prompt, and the agent answers "on it!". Several prompts in a row are delivered one after another. When there's nothing to deliver, the boss does a random floor round every 3-5 minutes ("ETA?", "nice work!", "wake up!") in a plain bubble. Change `BOSS_NAME` in `public/office.js` to rename.
+- **The boss**: you. The boss is named after the login of whoever runs the office (`xai.bandala` becomes `xai`); set `BOSS_NAME` to choose another name. The boss works in the glass corner office. Every time you send a prompt to a Claude Code or Codex session, the boss walks to that agent's desk and hands it over in a gold speech bubble showing the start of your prompt, and the agent answers "on it!". Several prompts in a row are delivered one after another. When there's nothing to deliver, the boss does a random floor round every 3-5 minutes ("ETA?", "nice work!", "wake up!") in a plain bubble.
 
 **Reporting to the boss.** When an agent finishes a task it walks to the boss office, stands in front of the desk and reports the first line of its final reply; the boss answers and the agent goes back to its desk. Agents that finish together queue up and report one at a time. Every report is kept in the side panel under Boss’s inbox (the last 20, saved in your browser).
 
@@ -25,15 +25,45 @@ Office life on top of that:
 
 The side panel lists every session with its project, model, current tool, your last prompt and the agent's last reply. The browser tab shows how many agents are waiting on you.
 
-## Run
+## Install on any laptop or PC
 
-Needs Node.js 18+ and nothing else (no `npm install`).
+The office reads the Claude Code and Codex sessions of whoever is signed in on that computer, from their own home folder. Nothing to configure.
+
+1. Install **Node.js 18 or newer** from https://nodejs.org (check with `node --version`).
+2. Get the code:
+   ```
+   git clone https://github.com/xaibandala/virtual-office.git
+   cd virtual-office
+   ```
+   or download the ZIP from GitHub (Code > Download ZIP) and unzip it. There is no `npm install` step: it has no dependencies.
+3. Start it:
+   - **Windows**: double-click `start-office.cmd` (starts the server and opens the browser).
+   - **Any system**: `npm start`, then open http://127.0.0.1:4317.
+
+Keep that window open while you use the office. To update later: `git pull` in the folder, then restart it.
+
+When it starts, the server prints the boss name and which AI tools it found on the computer, for example:
 
 ```
-npm start
+Virtual Office is open at http://127.0.0.1:4317
+  Boss: xai (from your login name; set BOSS_NAME to change it)
+  AI tools on this computer:
+    [shown]   Claude Code
+    [shown]   Codex
+    [not yet] Cursor
 ```
 
-Then open http://127.0.0.1:4317. On Windows you can also double-click `start-office.cmd`.
+The same list is at the bottom of the side panel. Only Claude Code and Codex appear in the office; other tools are listed so you know they were found.
+
+### Start automatically
+
+- **Windows**: double-click `install-autostart.cmd`. The office then starts hidden every time you sign in, and starts right away too. Double-click `uninstall-autostart.cmd` to undo it (this also stops the running office).
+- **macOS / Linux**: add a login job, for example with `crontab -e`:
+  ```
+  @reboot cd /path/to/virtual-office && node server.js
+  ```
+
+Starting it twice is harmless: the second copy sees the port is taken and exits.
 
 ## How it works
 
@@ -49,9 +79,12 @@ It only reads the end of each recent log, never writes to them, and refuses requ
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `PORT` | `4317` | Port to serve on |
+| `BOSS_NAME` | first part of your login name | Name of the boss in the corner office |
 | `ACTIVE_HOURS` | `8` | Sessions touched within this many hours get a desk |
 | `IDLE_MINUTES` | `20` | A finished agent moves to the lounge after this |
 | `CLAUDE_PROJECTS_DIR` | `~/.claude/projects` | Claude Code log folder |
 | `CODEX_HOME` | `~/.codex` | Codex home folder |
+
+Set a variable for one run with `PORT=4400 npm start` (macOS/Linux) or `set PORT=4400 && npm start` (Windows Command Prompt).
 
 Each team has 6 desks; the 6 most recently active sessions per tool are shown.
