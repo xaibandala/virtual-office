@@ -136,6 +136,36 @@ function projectLabel(cwd) {
   return baseName(cwd);
 }
 
+// Your own agents (~/.claude/agents/*.md) get a dedicated desk each, in pipeline order when the
+// description says "stage N".
+const AGENTS_DIR = process.env.CLAUDE_AGENTS_DIR || path.join(HOME, '.claude', 'agents');
+const TEAM_MAX = 8;
+let teamCache = { at: 0, list: [] };
+function customAgents(now) {
+  if (now - teamCache.at < 10000) return teamCache.list;
+  const list = [];
+  let names = [];
+  try { names = fs.readdirSync(AGENTS_DIR).filter(n => n.endsWith('.md')); } catch { /* no agents folder */ }
+  for (const n of names) {
+    let head = '';
+    try { head = readFileHead(path.join(AGENTS_DIR, n), 4096); } catch { continue; }
+    const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(head);
+    const field = k => { const m = fm && new RegExp('^' + k + ':\\s*(.*)$', 'm').exec(fm[1]); if (!m) return ''; let v = m[1].trim(); try { if (v.startsWith('"')) v = JSON.parse(v); } catch {} return v; };
+    const name = field('name') || n.replace(/\.md$/, '');
+    const description = field('description');
+    const stage = /stage (\d+)/i.exec(description);
+    list.push({ name, description: clip(description.replace(/\s*Use ONLY[\s\S]*$/, ''), 120), order: stage ? +stage[1] : 99 });
+  }
+  list.sort((a, b) => a.order - b.order || a.name.localeCompare(b.name));
+  teamCache = { at: now, list: list.slice(0, TEAM_MAX).map(({ name, description }) => ({ name, description })) };
+  return teamCache.list;
+}
+function readFileHead(file, bytes) {
+  const fd = fs.openSync(file, 'r');
+  try { const b = Buffer.alloc(bytes); const n = fs.readSync(fd, b, 0, bytes, 0); return b.subarray(0, n).toString('utf8'); }
+  finally { fs.closeSync(fd); }
+}
+
 const INTERNS_PER_PARENT = 6;          // most recent helpers kept per session (working ones first)
 const INTERN_STALE_MS = 5 * 60 * 1000; // an unfinished helper with no log writes for this long is treated as gone
 
@@ -169,8 +199,11 @@ async function claudeInterns(file, now) {
       status: finished ? 'done' : 'working', tool, toolDetail: detail, lastActivity: mtime,
     });
   }
-  return out.sort((a, b) => (a.status === 'working' ? 0 : 1) - (b.status === 'working' ? 0 : 1) || b.lastActivity - a.lastActivity)
-    .slice(0, INTERNS_PER_PARENT);
+  out.sort((a, b) => (a.status === 'working' ? 0 : 1) - (b.status === 'working' ? 0 : 1) || b.lastActivity - a.lastActivity);
+  // runs of your own agents are always kept (latest per agent); other helpers are capped
+  const team = new Set(customAgents(now).map(t => t.name)), seen = new Set();
+  const mine = out.filter(h => team.has(h.role) && !seen.has(h.role) && seen.add(h.role));
+  return [...out.filter(h => !team.has(h.role)).slice(0, INTERNS_PER_PARENT), ...mine];
 }
 
 // Reads the useful entries at the end of a log. Some single lines are over 1 MB (saved request
@@ -438,7 +471,7 @@ async function snapshot() {
   if (cache.data && now - cache.at < 1500) return cache.data;
   const [claude, codex] = await Promise.all([scanClaude(now), scanCodex(now)]);
   const data = {
-    now, idleMinutes: IDLE_MINUTES, activeHours: ACTIVE_HOURS, boss: BOSS, tools: detectTools(), platform: process.platform,
+    now, idleMinutes: IDLE_MINUTES, activeHours: ACTIVE_HOURS, boss: BOSS, team: customAgents(now), tools: detectTools(), platform: process.platform,
     sources: { claude: fs.existsSync(CLAUDE_DIR), codex: fs.existsSync(path.join(CODEX_DIR, 'sessions')) },
     agents: [...claude, ...codex],
   };

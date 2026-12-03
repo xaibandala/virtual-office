@@ -3,11 +3,38 @@
 // Status decides where a character belongs (desk, beside desk, couch); a behaviour
 // layer on top sends them on coffee runs, gossip, desk visits and stretches.
 
-const W = 960, H = 720;
+const W = 960, H = 840;
 const LOUNGE_BOTTOM = 600; // below it: the AI agents intern room
 const canvas = document.getElementById('office');
 const ctx = canvas.getContext('2d');
 ctx.imageSmoothingEnabled = false;
+
+// The layout is 960 wide; the canvas is widened to the window's shape (VW) and the layout is
+// centred in it (OX), with floors and walls continuing into the sides.
+let VW = W, OX = 0;
+function fitCanvas() {
+  const r = canvas.getBoundingClientRect();
+  if (!r.width || !r.height) return;
+  const vw = Math.max(W, Math.round(H * r.width / r.height));
+  if (vw === VW && canvas.width === vw) return;
+  VW = vw; OX = Math.floor((VW - W) / 2);
+  canvas.width = VW; canvas.height = H;
+  ctx.imageSmoothingEnabled = false;
+  roomCanvas = null;
+  spreadSeats();
+}
+
+// Intern and team desks spread over the full width; people sitting at them move along.
+function spreadSeats() {
+  const spread = (list, L, R) => list.forEach((st, i) => { st.x = Math.round(L + (R - L) * (i + 0.5) / list.length); });
+  spread(INTERN_SEATS.claude, 15 - OX, 459);
+  spread(INTERN_SEATS.codex, 501, 945 + OX);
+  for (const ip of interns.values()) {
+    const st = INTERN_SEATS[ip.team][ip.seat];
+    if (st && !ip.path.length && ip.pose === 'sit' && ip.y === st.y) ip.x = st.x;
+  }
+  for (const st of teamSeats()) { const m = teamMembers.get(st.name); if (m) Object.assign(m, { x: st.x, y: st.y, goal: st }); }
+}
 
 const COLORS = {
   claude: { shirt: '#d97757', shirtDark: '#b25d40', collar: '#f3e3d3', accent: '#d97757' },
@@ -91,16 +118,17 @@ const boss = {
 };
 
 const interns = new Map(); // id -> small helper character standing at its parent's desk
-function everyone() { return [...people.values(), boss, ...interns.values()]; }
+function everyone() { return [...people.values(), boss, ...interns.values(), ...teamMembers.values()]; }
 
 const INTERN_LOOK = {
   claude: { shirt: '#f2a383', shirtDark: '#d4846a', collar: '#ffffff', accent: '#d97757' },
   codex: { shirt: '#3d5068', shirtDark: '#2c3a4e', collar: '#3fb59a', accent: '#3fb59a' },
 };
-const EXIT_X = { claude: -24, codex: W + 24 };
+const exitX = team => (team === 'claude' ? -OX - 24 : W + OX + 24); // just off the visible edge
 
 // The "AI AGENTS INTERN" room along the bottom: every recent helper has a seat here.
 const INTERN_ROOM_Y = LOUNGE_BOTTOM;  // wall between the lounge and the intern room
+const INTERN_BOTTOM = 720;            // below it: the AI agent team room
 const INTERN_WALK_Y = INTERN_ROOM_Y + 18; // aisle just inside the room
 const INTERN_DOOR_X = 609;            // doorway between the boss office and the Codex couch
 const INTERN_DESK_Y = INTERN_ROOM_Y + 50;
@@ -135,7 +163,82 @@ function freeSeat(team) {
 function internLeave(ip) {
   if (ip.leaving) return;
   ip.leaving = true;
-  routeIntern(ip, { x: EXIT_X[ip.team], y: INTERN_WALK_Y, pose: 'stand' });
+  routeIntern(ip, { x: exitX(ip.team), y: INTERN_WALK_Y, pose: 'stand' });
+}
+
+// ---------- AI agent team: your own agents (~/.claude/agents), each at a dedicated desk ----------
+const TEAM_ROOM_Y = INTERN_BOTTOM;
+const TEAM_DESK_Y = TEAM_ROOM_Y + 56;
+const TEAM_LOOK = { shirt: '#6b5bd6', shirtDark: '#4f42a8', collar: '#ffffff', accent: '#ffd84a' };
+const teamMembers = new Map(); // agent name -> person
+let teamNames = [];
+function teamSeats() {
+  const n = teamNames.length;
+  return teamNames.map((name, i) => ({ name, x: Math.round(-OX + VW / n * (i + 0.5)), y: TEAM_DESK_Y + 6, pose: 'sit' }));
+}
+const isTeamRole = role => teamMembers.has(role);
+
+function syncTeam(team, list) {
+  const names = (team || []).map(t => t.name);
+  if (names.join('|') !== teamNames.join('|')) {
+    teamNames = names;
+    roomCanvas = null; // redraw the chairs
+    for (const k of [...teamMembers.keys()]) if (!names.includes(k)) teamMembers.delete(k);
+    teamSeats().forEach((st, i) => {
+      let m = teamMembers.get(st.name);
+      if (!m) {
+        m = { id: 'team:' + st.name, isIntern: true, isTeam: true, team: 'claude', path: [], act: null, t0: Math.random() * 1000,
+          look: { ...lookFor('team:' + st.name, 'claude'), ...TEAM_LOOK, team: 'claude' } };
+        teamMembers.set(st.name, m);
+      }
+      Object.assign(m, { x: st.x, y: st.y, pose: 'sit', goal: st, seat: i, slotIndex: 0,
+        desc: (team.find(t => t.name === st.name) || {}).description || '' });
+    });
+  }
+  // latest run of each agent across all sessions (a running one wins)
+  for (const [name, m] of teamMembers) {
+    let best = null;
+    for (const a of list) for (const h of a.interns || []) {
+      if (h.role !== name) continue;
+      const better = !best || (h.status === 'working') > (best.h.status === 'working') ||
+        ((h.status === 'working') === (best.h.status === 'working') && h.lastActivity > best.h.lastActivity);
+      if (better) best = { h, a };
+    }
+    const prev = m.info ? m.info.status : null;
+    m.info = best ? best.h : { role: name, status: 'free' };
+    m.parentId = best ? best.a.id : null;
+    m.parentTitle = best ? best.a.title : '';
+    m.agent = { status: m.info.status === 'working' ? 'working' : 'done', project: best ? best.a.project : '' };
+    if (prev === 'working' && m.info.status !== 'working') say(m, 'done!', 2000);
+    else if (prev && prev !== 'working' && m.info.status === 'working') say(m, 'on it!', 1600);
+  }
+}
+
+function drawTeamDesk(st, m, t) {
+  const x = st.x, y = TEAM_DESK_Y;
+  const working = m && m.info && m.info.status === 'working';
+  rect(x - 44, y, 88, 14, '#e9ebef'); rect(x - 44, y, 88, 2, '#ffffff');
+  rect(x - 44, y + 14, 88, 10, '#a3a9b5');
+  rect(x - 42, y + 24, 3, 8, '#5b6170'); rect(x + 39, y + 24, 3, 8, '#5b6170');
+  // monitor
+  rect(x + 10, y - 22, 30, 20, '#22252e'); rect(x + 12, y - 20, 26, 15, working ? '#1d3b63' : '#2e323d'); rect(x + 23, y - 2, 4, 2, '#22252e');
+  if (working) {
+    ctx.globalAlpha = 0.55 + 0.25 * Math.sin(t / 8 + x);
+    rect(x + 14, y - 18, 16, 2, COLORS.working); rect(x + 14, y - 14, 20, 2, '#9cc7ff'); rect(x + 14, y - 10, 12, 2, COLORS.working);
+    ctx.globalAlpha = 1;
+  }
+  rect(x - 36, y + 3, 10, 7, '#ffd84a'); // sticky notes
+  // nameplate + status
+  roundRect(x - 62, y + 33, 124, 13, 3, '#1b1e2a', '#6b5bd6');
+  text(shorten(st.name, 21), x, y + 39.5, { size: 9, color: '#e7e2ff' });
+  let line = 'free', col = '#ffffff77';
+  if (m && m.info && m.info.status === 'working') { line = `working for ${deskNameFor(m.parentId)}`; col = COLORS.working; }
+  else if (m && m.info && m.info.status === 'done') { line = `done ${ago(m.info.lastActivity)} · ${deskNameFor(m.parentId)}`; col = COLORS.done; }
+  text(shorten(line, 27), x, y + 54, { size: 8, color: col, bold: false });
+}
+function ago(ms) {
+  const s = Math.max(0, (Date.now() - ms) / 1000);
+  return s < 60 ? 'just now' : s < 3600 ? `${Math.floor(s / 60)}m ago` : `${Math.floor(s / 3600)}h ago`;
 }
 
 let internsFirstSync = true;
@@ -144,7 +247,7 @@ function syncInterns(list) {
   for (const a of list) {
     const parent = people.get(a.id);
     if (!parent) continue;
-    for (const h of a.interns || []) pool[a.team].push({ h, a, parent });
+    for (const h of a.interns || []) if (!(a.team === 'claude' && isTeamRole(h.role))) pool[a.team].push({ h, a, parent });
   }
   const shown = new Set();
   for (const team of ['claude', 'codex']) {
@@ -587,23 +690,28 @@ function skyFor(hour) {
 
 function buildRoom(hour) {
   const c = document.createElement('canvas');
-  c.width = W; c.height = H;
+  c.width = VW; c.height = H;
   const g = c.getContext('2d');
+  g.translate(OX, 0);
+  const X0 = -Math.ceil(OX / 120) * 120, XW = W - 2 * X0; // floors and walls run past the layout
   const R = (x, y, w, h, col) => { g.fillStyle = col; g.fillRect(x, y, w, h); };
   const label = (str, x, y, size, col, align = 'center') => {
     g.font = `bold ${size}px Consolas, monospace`; g.textAlign = align; g.textBaseline = 'middle'; g.fillStyle = col; g.fillText(str, x, y);
   };
 
   // wall: dark panels with an accent strip
-  R(0, 0, W, WALL, '#353a4c');
-  for (let x = 0; x < W; x += 60) R(x, 0, 1, WALL - 10, '#3d4357');
-  R(0, WALL - 14, W, 4, '#2b3040');
-  R(0, WALL - 10, W, 10, '#262a38');
+  R(X0, 0, XW, WALL, '#353a4c');
+  for (let x = X0; x < X0 + XW; x += 60) R(x, 0, 1, WALL - 10, '#3d4357');
+  R(X0, WALL - 14, XW, 4, '#2b3040');
+  R(X0, WALL - 10, XW, 10, '#262a38');
 
   // two windows
   const [sky1, sky2] = skyFor(hour);
   const night = hour < 5 || hour >= 19;
-  for (const wx of [336, 534]) {
+  const extra = [];
+  for (let wx = W + 40; wx + 94 <= W + OX; wx += 200) extra.push(wx);
+  for (let wx = -134; wx >= -OX + 4; wx -= 200) extra.push(wx);
+  for (const wx of [336, 534, ...extra]) {
     R(wx - 4, 16, 98, 58, '#20242f');
     const grd = g.createLinearGradient(0, 20, 0, 70);
     grd.addColorStop(0, sky1); grd.addColorStop(1, sky2);
@@ -639,37 +747,49 @@ function buildRoom(hour) {
 
   // floor: office carpet tiles, warm on the Claude side, cool on the Codex side
   for (let y = WALL; y < LOUNGE_Y; y += 40) {
-    for (let x = 0; x < W; x += 40) {
+    for (let x = X0; x < X0 + XW; x += 40) {
       const left = x < 480;
       const a = left ? ['#5c5966', '#615e6b'] : ['#525c69', '#57616e'];
-      R(x, y, 40, 40, a[(x / 40 + (y - WALL) / 40) % 2]);
+      R(x, y, 40, 40, a[(((x / 40 + (y - WALL) / 40) % 2) + 2) % 2]);
       R(x, y, 40, 1, left ? '#54525e' : '#4b5461');
       R(x, y, 1, 40, left ? '#54525e' : '#4b5461');
       if ((x / 40 * 7 + (y - WALL) / 40 * 3) % 5 === 0) R(x + 12, y + 18, 3, 3, left ? '#67646f' : '#5d6774'); // carpet fleck
     }
   }
   // floor cable trunking along the corridor, in team colours
-  R(0, CORRIDOR_Y + 10, 470, 4, '#3f3d47'); R(0, CORRIDOR_Y + 11, 470, 1, '#c4664a66');
-  R(490, CORRIDOR_Y + 10, 470, 4, '#3a424e'); R(490, CORRIDOR_Y + 11, 470, 1, '#2d8f7866');
+  R(X0, CORRIDOR_Y + 10, 470 - X0, 4, '#3f3d47'); R(X0, CORRIDOR_Y + 11, 470 - X0, 1, '#c4664a66');
+  R(490, CORRIDOR_Y + 10, 470 - X0, 4, '#3a424e'); R(490, CORRIDOR_Y + 11, 470 - X0, 1, '#2d8f7866');
 
   // lounge carpet
-  R(0, LOUNGE_Y, W, LOUNGE_BOTTOM - LOUNGE_Y, '#3e4766');
-  for (let y = LOUNGE_Y; y < LOUNGE_BOTTOM; y += 8) for (let x = (y / 8) % 2 * 8; x < W; x += 16) R(x, y, 2, 2, '#46507355');
-  R(0, LOUNGE_Y, W, 4, '#323a55');
+  R(X0, LOUNGE_Y, XW, LOUNGE_BOTTOM - LOUNGE_Y, '#3e4766');
+  for (let y = LOUNGE_Y; y < LOUNGE_BOTTOM; y += 8) for (let x = X0 + (y / 8) % 2 * 8; x < X0 + XW; x += 16) R(x, y, 2, 2, '#46507355');
+  R(X0, LOUNGE_Y, XW, 4, '#323a55');
   label('LOUNGE', 140, LOUNGE_BOTTOM - 12, 11, '#ffffff55');
   label('LOUNGE', 755, LOUNGE_BOTTOM - 12, 11, '#ffffff55');
 
   // AI agents intern room: light vinyl floor, a wall with a doorway next to the boss office
-  for (let y = INTERN_ROOM_Y; y < H; y += 24) for (let x = 0; x < W; x += 24) {
+  for (let y = INTERN_ROOM_Y; y < INTERN_BOTTOM; y += 24) for (let x = X0; x < X0 + XW; x += 24) {
     R(x, y, 24, 24, ((x + y - INTERN_ROOM_Y) / 24) % 2 ? '#737b8b' : '#6c7484');
   }
-  R(0, INTERN_ROOM_Y, INTERN_DOOR_X - 12, 8, '#2b3040'); R(INTERN_DOOR_X + 12, INTERN_ROOM_Y, W - INTERN_DOOR_X - 12, 8, '#2b3040');
+  R(X0, INTERN_ROOM_Y, INTERN_DOOR_X - 12 - X0, 8, '#2b3040'); R(INTERN_DOOR_X + 12, INTERN_ROOM_Y, X0 + XW - INTERN_DOOR_X - 12, 8, '#2b3040');
   R(INTERN_DOOR_X - 12, INTERN_ROOM_Y + 8, 24, 6, '#3a3f52'); // door mat
   R(150, INTERN_ROOM_Y - 6, 220, 20, '#1b1e2a'); R(153, INTERN_ROOM_Y - 3, 214, 14, '#6b5bd6');
   label('AI AGENTS INTERN', 260, INTERN_ROOM_Y + 4, 11, '#ffffff');
-  label('CLAUDE INTERNS', 237, H - 6, 9, '#ffc9b388');
-  label('CODEX INTERNS', 723, H - 6, 9, '#b8f0e288');
-  R(479, INTERN_ROOM_Y + 8, 2, H - INTERN_ROOM_Y - 8, '#5f6676'); // team divider
+  label('CLAUDE INTERNS', 440, INTERN_ROOM_Y + 22, 9, '#ffc9b388');
+  label('CODEX INTERNS', 900, INTERN_ROOM_Y + 22, 9, '#b8f0e288');
+  R(479, INTERN_ROOM_Y + 8, 2, INTERN_BOTTOM - INTERN_ROOM_Y - 8, '#5f6676'); // team divider
+
+  // AI agent team room: wood floor, one desk per agent of yours
+  for (let y = TEAM_ROOM_Y; y < H; y += 12) {
+    R(X0, y, XW, 12, (y / 12) % 2 ? '#6b5442' : '#634d3c');
+    for (let x = X0 + ((y / 12) % 3) * 40; x < X0 + XW; x += 120) R(x, y, 2, 12, '#574333');
+  }
+  R(X0, TEAM_ROOM_Y, XW, 8, '#2b3040');
+  R(INTERN_DOOR_X - 12, TEAM_ROOM_Y, 24, 8, '#3a3f52'); // doorway from the intern room
+  R(560, TEAM_ROOM_Y - 6, 240, 20, '#1b1e2a'); R(563, TEAM_ROOM_Y - 3, 234, 14, '#2f7d6d');
+  label('AI AGENT TEAM', 680, TEAM_ROOM_Y + 4, 11, '#ffffff');
+  if (!teamSeats().length) label('Add agents to ~/.claude/agents to give them a desk here', W / 2, TEAM_ROOM_Y + 66, 10, '#ffffff77');
+  for (const st of teamSeats()) { R(st.x - 13, TEAM_DESK_Y - 28, 26, 26, '#1d1f27'); R(st.x - 11, TEAM_DESK_Y - 26, 22, 22, '#3b2f5c'); }
   for (const team of ['claude', 'codex']) for (const st of INTERN_SEATS[team]) { // small chairs
     R(st.x - 10, INTERN_DESK_Y - 22, 20, 20, '#1d1f27'); R(st.x - 8, INTERN_DESK_Y - 20, 16, 16, '#2b2e39');
   }
@@ -1022,9 +1142,12 @@ function step() {
 function render() {
   tick++;
   step();
+  fitCanvas();
   const hour = new Date().getHours();
   if (!roomCanvas || hour !== roomHour) { roomCanvas = buildRoom(hour); roomHour = hour; }
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.drawImage(roomCanvas, 0, 0);
+  ctx.setTransform(1, 0, 0, 1, OX, 0);
   drawLiveWall(tick);
 
   // wall clock
@@ -1046,6 +1169,7 @@ function render() {
     items.push({ y: 506, draw: () => drawCouchCushions(team) });
   }
   items.push({ y: BOSS_DESK.y + 40, draw: () => drawBossDesk(tick) });
+  for (const st of teamSeats()) items.push({ y: TEAM_DESK_Y + 20, draw: () => drawTeamDesk(st, teamMembers.get(st.name), tick) });
   for (const team of ['claude', 'codex']) {
     INTERN_SEATS[team].forEach((st, i) => {
       const owner = [...interns.values()].find(ip => ip.team === team && ip.seat === i && !ip.leaving);
@@ -1260,7 +1384,9 @@ function renderPanel() {
 // ---------- interaction ----------
 function canvasPoint(ev) {
   const r = canvas.getBoundingClientRect();
-  return { x: (ev.clientX - r.left) * (W / r.width), y: (ev.clientY - r.top) * (H / r.height) };
+  const s = Math.min(r.width / VW, r.height / H); // object-fit: contain
+  const ox = (r.width - VW * s) / 2, oy = (r.height - H * s) / 2;
+  return { x: (ev.clientX - r.left - ox) / s - OX, y: (ev.clientY - r.top - oy) / s };
 }
 function personAt(pt) {
   let best = null;
@@ -1277,6 +1403,14 @@ canvas.addEventListener('mousemove', ev => {
   if (!p) { tipEl.hidden = true; return; }
   if (p.isBoss) {
     tipEl.replaceChildren(el('b', null, BOSS_NAME), el('div', 'muted', 'The Boss'));
+  } else if (p.isTeam) {
+    const h = p.info || {};
+    const state = h.status === 'working' ? 'working' : h.status === 'done' ? 'finished' : 'free';
+    tipEl.replaceChildren(el('b', null, `${h.role} (your agent, ${state})`));
+    if (p.desc) tipEl.append(el('div', 'muted', p.desc));
+    if (p.parentId) tipEl.append(el('div', 'muted', `Last run for ${deskNameFor(p.parentId)}: ${p.parentTitle || ''}`));
+    if (h.label) tipEl.append(el('div', null, h.label));
+    if (h.tool) tipEl.append(el('div', 'muted', `${h.tool}${h.toolDetail ? ': ' + h.toolDetail : ''}`));
   } else if (p.isIntern) {
     const h = p.info || {};
     tipEl.replaceChildren(el('b', null, `${h.role || 'helper'} (helper, ${h.status === 'working' ? 'working' : 'finished'})`), el('div', 'muted', `Working for ${deskNameFor(p.parentId)}: ${p.parentTitle || ''}`));
@@ -1315,6 +1449,7 @@ async function poll() {
       document.getElementById('boss-name').textContent = BOSS_NAME;
     }
     sync(data.agents);
+    syncTeam(data.team, data.agents);
     syncInterns(data.agents);
     renderPanel();
   } catch {

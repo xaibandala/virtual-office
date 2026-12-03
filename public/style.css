@@ -32,8 +32,7 @@ body {
 }
 #office {
   width: 100%;
-  max-height: calc(100vh - 32px);
-  aspect-ratio: 960 / 720;
+  height: calc(100vh - 32px);
   object-fit: contain;
   image-rendering: pixelated;
   border-radius: 10px;

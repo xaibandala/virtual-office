@@ -19,6 +19,8 @@ Office life on top of that:
 
 **Interns (helper agents).** Every helper a session sent out in the last 8 hours has a seat in the **AI AGENTS INTERN** room along the bottom of the office (Claude interns on the left, Codex interns on the right), with its role and "for Claude #1" under its desk. While a helper works, it gets up, walks through the doorway to its parent's desk and stands there with a bubble showing its current tool. When it finishes it says "done!" and goes back to its seat, so finished helpers stay visible like the main agents. Up to 6 seats per team; working helpers come first, then the most recent. Hover an intern to see what it did; the parent's card says how many finished helpers are in the intern room.
 
+**AI agent team (your own agents).** Every agent you define in `~/.claude/agents/*.md` (for example requirement-analyst, planner, architect, developer, code-reviewer, tester, documentation-writer) gets a permanent desk with its name in the **AI AGENT TEAM** room at the bottom, up to 8 agents. Agents whose description says "stage N" are ordered by stage. When one of them runs in any Claude Code session, its monitor lights up, it shows its current tool, and the desk says which agent it works for ("working for Claude #1"). When it finishes it says "done!" and the desk shows when and for whom it last ran. Runs of these agents go to their own desks, not to the intern room. Hover a team member for its description and last task. Set `CLAUDE_AGENTS_DIR` to read agents from another folder.
+
 - Claude Code: subagents from the Agent tool (`~/.claude/projects/<project>/<session>/subagents/`).
 - Codex: helper sessions that name a parent thread, such as guardian safety reviews and spawned agents.
 
@@ -90,6 +92,7 @@ It only reads the end of each recent log, never writes to them, and refuses requ
 | --- | --- | --- |
 | `PORT` | `4317` | Port to serve on |
 | `BOSS_NAME` | first part of your login name | Name of the boss in the corner office |
+| `CLAUDE_AGENTS_DIR` | `~/.claude/agents` | Folder of your own agents that get a desk in the AI agent team room |
 | `ACTIVE_HOURS` | `8` | Sessions touched within this many hours get a desk |
 | `IDLE_MINUTES` | `20` | A finished agent moves to the lounge after this |
 | `CLAUDE_PROJECTS_DIR` | `~/.claude/projects` | Claude Code log folder |
