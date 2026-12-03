@@ -1,0 +1,328 @@
+// Virtual Office: a local, read-only view of your Claude Code and Codex sessions.
+// It reads the session logs both tools write on this computer and serves a
+// pixel-art office at http://127.0.0.1:PORT. Nothing is sent anywhere else.
+'use strict';
+
+const http = require('http');
+const fs = require('fs');
+const fsp = fs.promises;
+const path = require('path');
+const os = require('os');
+
+const PORT = Number(process.env.PORT || 4317);
+const HOST = '127.0.0.1'; // localhost only: the logs contain your conversations
+const HOME = os.homedir();
+const CLAUDE_DIR = process.env.CLAUDE_PROJECTS_DIR || path.join(HOME, '.claude', 'projects');
+const CODEX_DIR = process.env.CODEX_HOME || path.join(HOME, '.codex');
+const ACTIVE_HOURS = Number(process.env.ACTIVE_HOURS || 8); // sessions touched within this window get a desk
+const IDLE_MINUTES = Number(process.env.IDLE_MINUTES || 20); // after this, a finished agent goes to the lounge
+const MAX_PER_TEAM = 6;
+const TAIL_BYTES = 256 * 1024;
+const PUBLIC_DIR = path.join(__dirname, 'public');
+
+// ---------- helpers ----------
+
+async function readTail(file, bytes = TAIL_BYTES) {
+  const fh = await fsp.open(file, 'r');
+  try {
+    const { size } = await fh.stat();
+    const start = Math.max(0, size - bytes);
+    const buf = Buffer.alloc(size - start);
+    await fh.read(buf, 0, buf.length, start);
+    let text = buf.toString('utf8');
+    if (start > 0) text = text.slice(text.indexOf('\n') + 1); // drop partial first line
+    return text;
+  } finally {
+    await fh.close();
+  }
+}
+
+async function readHead(file, bytes = 64 * 1024) {
+  const fh = await fsp.open(file, 'r');
+  try {
+    const buf = Buffer.alloc(bytes);
+    const { bytesRead } = await fh.read(buf, 0, bytes, 0);
+    return buf.slice(0, bytesRead).toString('utf8');
+  } finally {
+    await fh.close();
+  }
+}
+
+function parseLines(text) {
+  const out = [];
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    try { out.push(JSON.parse(line)); } catch { /* partial or odd line */ }
+  }
+  return out;
+}
+
+function clip(s, n = 140) {
+  if (s == null) return '';
+  s = String(s).replace(/\s+/g, ' ').trim();
+  return s.length > n ? s.slice(0, n - 1) + '…' : s;
+}
+
+function baseName(p) {
+  if (!p) return '';
+  return String(p).replace(/[\\/]+$/, '').split(/[\\/]/).pop();
+}
+
+function toolDetail(input) {
+  if (!input || typeof input !== 'object') return '';
+  const v = input.description || input.title || input.command || input.file_path || input.path ||
+    input.pattern || input.url || input.query || input.prompt || input.skill || '';
+  if (typeof v !== 'string') return '';
+  if (v === input.file_path || v === input.path) return baseName(v);
+  return clip(v, 60);
+}
+
+async function walk(dir, depth, filter, out = []) {
+  let entries;
+  try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch { return out; }
+  for (const e of entries) {
+    const full = path.join(dir, e.name);
+    if (e.isDirectory() && depth > 0) await walk(full, depth - 1, filter, out);
+    else if (e.isFile() && filter(e.name)) out.push(full);
+  }
+  return out;
+}
+
+async function recentFiles(files, sinceMs) {
+  const stats = await Promise.all(files.map(async f => {
+    try { const s = await fsp.stat(f); return { file: f, mtime: s.mtimeMs }; } catch { return null; }
+  }));
+  return stats.filter(s => s && s.mtime >= sinceMs).sort((a, b) => b.mtime - a.mtime);
+}
+
+function finishStatus(agent, now) {
+  const ageMin = (now - agent.lastActivity) / 60000;
+  if (agent.status === 'working' && ageMin > 30) agent.status = 'idle'; // stale log, probably closed
+  if (agent.status === 'done' && ageMin > IDLE_MINUTES) agent.status = 'idle';
+  return agent;
+}
+
+// ---------- Claude Code ----------
+
+async function scanClaude(now) {
+  let dirs;
+  try { dirs = await fsp.readdir(CLAUDE_DIR, { withFileTypes: true }); } catch { return []; }
+  const files = [];
+  for (const d of dirs) {
+    if (!d.isDirectory()) continue;
+    const pdir = path.join(CLAUDE_DIR, d.name);
+    try {
+      for (const f of await fsp.readdir(pdir)) if (f.endsWith('.jsonl')) files.push(path.join(pdir, f));
+    } catch { /* ignore */ }
+  }
+  const recent = (await recentFiles(files, now - ACTIVE_HOURS * 3600e3)).slice(0, MAX_PER_TEAM * 2);
+  const agents = await Promise.all(recent.map(r => parseClaude(r.file, r.mtime, now).catch(() => null)));
+  return agents.filter(a => a && a.hasConversation).slice(0, MAX_PER_TEAM);
+}
+
+const claudeHeads = new Map(); // file -> starting cwd
+async function claudeStartCwd(file) {
+  if (claudeHeads.has(file)) return claudeHeads.get(file);
+  const first = parseLines(await readHead(file)).find(e => e.cwd);
+  const cwd = first ? first.cwd : '';
+  if (cwd) claudeHeads.set(file, cwd);
+  return cwd;
+}
+
+function projectLabel(cwd) {
+  if (!cwd) return '';
+  const norm = p => String(p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  if (norm(cwd) === norm(HOME)) return '~ (home)';
+  return baseName(cwd);
+}
+
+async function parseClaude(file, mtime, now) {
+  const entries = parseLines(await readTail(file));
+  const a = {
+    id: 'claude:' + path.basename(file, '.jsonl'),
+    team: 'claude',
+    title: '', project: '', cwd: '',
+    status: 'idle', tool: '', toolDetail: '',
+    lastPrompt: '', lastMessage: '',
+    lastActivity: mtime, hasConversation: false, model: '',
+  };
+  // The project is the folder the session started in; later cwd values follow the shell around.
+  a.cwd = await claudeStartCwd(file);
+  let last = null; // last user/assistant/turn-end entry
+  for (const e of entries) {
+    if (e.cwd && !a.cwd) a.cwd = e.cwd;
+    if (e.type === 'ai-title' && e.aiTitle) a.title = e.aiTitle;
+    if (e.type === 'custom-title' && e.customTitle) a.title = e.customTitle;
+    if (e.type === 'last-prompt' && e.lastPrompt) a.lastPrompt = clip(e.lastPrompt);
+    if (e.isSidechain) continue;
+    if (e.type === 'system' && e.subtype === 'turn_duration') { last = { kind: 'turnEnd', ts: e.timestamp }; continue; }
+    if (e.type !== 'user' && e.type !== 'assistant') continue;
+    const msg = e.message || {};
+    const content = typeof msg.content === 'string' ? [{ type: 'text', text: msg.content }] : (msg.content || []);
+    a.hasConversation = true;
+    if (e.type === 'assistant') {
+      if (msg.model && !msg.model.startsWith('<')) a.model = msg.model;
+      for (const c of content) {
+        if (c.type === 'text' && c.text && c.text.trim()) { a.lastMessage = clip(c.text, 220); last = { kind: 'text', ts: e.timestamp }; }
+        if (c.type === 'tool_use') { a.tool = c.name; a.toolDetail = toolDetail(c.input); last = { kind: 'tool', ts: e.timestamp }; }
+      }
+    } else {
+      for (const c of content) {
+        if (c.type === 'tool_result') { last = { kind: 'toolResult', ts: e.timestamp }; }
+        else if (c.type === 'text' && c.text) {
+          const t = c.text.trim();
+          if (/^\[Request interrupted/.test(t)) { last = { kind: 'turnEnd', ts: e.timestamp }; continue; }
+          if (e.isMeta || t.startsWith('<')) continue; // injected context, not something you typed
+          a.lastPrompt = clip(t); a.promptAt = e.timestamp || ''; last = { kind: 'prompt', ts: e.timestamp };
+        }
+      }
+    }
+  }
+  if (last && last.ts) a.lastActivity = Math.max(Date.parse(last.ts) || 0, mtime);
+  const quietSec = (now - mtime) / 1000;
+  if (!last || last.kind === 'turnEnd') a.status = 'done';
+  else if (last.kind === 'tool') a.status = 'working';
+  else if (last.kind === 'prompt' || last.kind === 'toolResult') { a.status = 'working'; a.tool = ''; a.toolDetail = ''; }
+  else if (last.kind === 'text') a.status = quietSec > 15 ? 'done' : 'working';
+  if (a.status !== 'working') { a.tool = ''; a.toolDetail = ''; }
+  if (a.status === 'working' && a.tool && quietSec > 60) a.note = `${a.tool} has run ${Math.round(quietSec)}s: it may be waiting for your approval`;
+  a.project = projectLabel(a.cwd) || path.basename(path.dirname(file));
+  if (!a.title) a.title = a.lastPrompt || a.project;
+  return finishStatus(a, now);
+}
+
+// ---------- Codex ----------
+
+let codexTitles = { mtime: 0, map: new Map() };
+async function loadCodexTitles() {
+  const f = path.join(CODEX_DIR, 'session_index.jsonl');
+  try {
+    const s = await fsp.stat(f);
+    if (s.mtimeMs === codexTitles.mtime) return codexTitles.map;
+    const map = new Map();
+    for (const e of parseLines(await fsp.readFile(f, 'utf8'))) if (e.id && e.thread_name) map.set(e.id, e.thread_name);
+    codexTitles = { mtime: s.mtimeMs, map };
+  } catch { /* no index */ }
+  return codexTitles.map;
+}
+
+const codexHeads = new Map(); // file -> { cwd, id }
+async function codexMeta(file) {
+  if (codexHeads.has(file)) return codexHeads.get(file);
+  const meta = { cwd: '', id: '' };
+  for (const e of parseLines(await readHead(file))) {
+    if (e.type === 'session_meta' && e.payload) { meta.cwd = e.payload.cwd || meta.cwd; meta.id = e.payload.id || e.payload.session_id || meta.id; }
+    if (e.type === 'turn_context' && e.payload && e.payload.cwd) { meta.cwd = e.payload.cwd; break; }
+  }
+  codexHeads.set(file, meta);
+  return meta;
+}
+
+async function scanCodex(now) {
+  const files = await walk(path.join(CODEX_DIR, 'sessions'), 3, n => n.endsWith('.jsonl'));
+  const recent = (await recentFiles(files, now - ACTIVE_HOURS * 3600e3)).slice(0, MAX_PER_TEAM * 2);
+  const titles = await loadCodexTitles();
+  const agents = await Promise.all(recent.map(r => parseCodex(r.file, r.mtime, now, titles).catch(() => null)));
+  return agents.filter(a => a && a.hasConversation).slice(0, MAX_PER_TEAM);
+}
+
+function codexText(content) {
+  if (!Array.isArray(content)) return '';
+  return content.map(c => c.text || '').join(' ').trim();
+}
+
+async function parseCodex(file, mtime, now, titles) {
+  const meta = await codexMeta(file);
+  const entries = parseLines(await readTail(file));
+  const idFromName = (path.basename(file).match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/) || [])[1];
+  const id = meta.id || idFromName || path.basename(file);
+  const a = {
+    id: 'codex:' + id, team: 'codex',
+    title: titles.get(id) || '', project: '', cwd: meta.cwd,
+    status: 'done', tool: '', toolDetail: '',
+    lastPrompt: '', lastMessage: '',
+    lastActivity: mtime, hasConversation: false, model: '',
+  };
+  let working = false, waitingApproval = false, lastTs = null;
+  for (const e of entries) {
+    const p = e.payload || {};
+    if (e.timestamp) lastTs = e.timestamp;
+    if (e.type === 'turn_context' && p.cwd) a.cwd = p.cwd;
+    if (e.type === 'event_msg') {
+      if (p.type === 'thread_settings_applied' && p.thread_settings && p.thread_settings.model) a.model = p.thread_settings.model;
+      if (p.type === 'task_started') { working = true; waitingApproval = false; a.tool = ''; a.toolDetail = ''; a.hasConversation = true; }
+      if (p.type === 'task_complete' || p.type === 'turn_aborted') {
+        working = false; waitingApproval = false;
+        if (p.last_agent_message) a.lastMessage = clip(p.last_agent_message, 220);
+      }
+      if (/approval_request/.test(p.type || '')) waitingApproval = true;
+    }
+    if (e.type === 'response_item') {
+      if (p.type === 'message') {
+        const t = codexText(p.content);
+        if (p.role === 'assistant' && t) { a.lastMessage = clip(t, 220); a.hasConversation = true; }
+        if (p.role === 'user' && t && !t.startsWith('<')) { a.lastPrompt = clip(t); a.promptAt = e.timestamp || ''; a.hasConversation = true; }
+      }
+      if (p.type === 'function_call' || p.type === 'custom_tool_call' || p.type === 'local_shell_call') {
+        a.tool = p.name || p.type;
+        let args = p.arguments;
+        try { if (typeof args === 'string') args = JSON.parse(args); } catch { args = null; }
+        a.toolDetail = toolDetail(args) || (typeof p.input === 'string' ? clip(p.input.split('\n')[0], 60) : '');
+      }
+      if (/_output$/.test(p.type || '')) { a.tool = ''; a.toolDetail = ''; waitingApproval = false; }
+    }
+  }
+  if (lastTs) a.lastActivity = Math.max(Date.parse(lastTs) || 0, mtime);
+  a.status = waitingApproval ? 'waiting' : working ? 'working' : 'done';
+  if (waitingApproval) a.note = 'Waiting for your approval';
+  a.project = projectLabel(a.cwd) || 'codex';
+  if (!a.title) a.title = a.lastPrompt || a.project;
+  return finishStatus(a, now);
+}
+
+// ---------- snapshot + HTTP ----------
+
+let cache = { at: 0, data: null };
+async function snapshot() {
+  const now = Date.now();
+  if (cache.data && now - cache.at < 1500) return cache.data;
+  const [claude, codex] = await Promise.all([scanClaude(now), scanCodex(now)]);
+  const data = {
+    now, idleMinutes: IDLE_MINUTES, activeHours: ACTIVE_HOURS,
+    sources: { claude: fs.existsSync(CLAUDE_DIR), codex: fs.existsSync(path.join(CODEX_DIR, 'sessions')) },
+    agents: [...claude, ...codex],
+  };
+  cache = { at: now, data };
+  return data;
+}
+
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  // Refuse requests whose Host is not this machine (blocks DNS-rebinding reads of your logs).
+  const host = (req.headers.host || '').split(':')[0];
+  if (!['127.0.0.1', 'localhost'].includes(host)) { res.writeHead(403); return res.end('Forbidden'); }
+  try {
+    if (url.pathname === '/api/agents') {
+      const data = await snapshot();
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      return res.end(JSON.stringify(data));
+    }
+    const rel = url.pathname === '/' ? 'index.html' : decodeURIComponent(url.pathname).replace(/^\/+/, '');
+    const file = path.resolve(PUBLIC_DIR, rel);
+    if (!file.startsWith(PUBLIC_DIR + path.sep)) { res.writeHead(404); return res.end('Not found'); }
+    const body = await fsp.readFile(file);
+    res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
+    res.end(body);
+  } catch (err) {
+    res.writeHead(err.code === 'ENOENT' ? 404 : 500);
+    res.end(err.code === 'ENOENT' ? 'Not found' : 'Server error');
+  }
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`Virtual Office is open at http://${HOST}:${PORT}`);
+  console.log(`  Claude Code logs: ${CLAUDE_DIR}`);
+  console.log(`  Codex logs:       ${path.join(CODEX_DIR, 'sessions')}`);
+});

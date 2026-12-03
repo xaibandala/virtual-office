@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Virtual Office</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main id="stage">
+    <canvas id="office" width="960" height="600" aria-label="Pixel office showing your Claude Code and Codex sessions"></canvas>
+    <div id="tip" hidden></div>
+  </main>
+  <aside id="panel">
+    <header>
+      <h1>Virtual Office</h1>
+      <p id="summary">Opening the office…</p>
+      <p id="boss-line">Boss: <b>xai</b>, in the corner office</p>
+    </header>
+    <div id="legend">
+      <span><i class="dot working"></i>Working</span>
+      <span><i class="dot waiting"></i>Waiting</span>
+      <span><i class="dot done"></i>Finished</span>
+      <span><i class="dot idle"></i>Idle</span>
+    </div>
+    <section id="list"></section>
+    <footer id="foot"></footer>
+  </aside>
+  <script src="office.js"></script>
+</body>
+</html>

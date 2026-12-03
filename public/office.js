@@ -1,0 +1,862 @@
+'use strict';
+// Pixel office renderer. Polls /api/agents and moves one character per session.
+// Status decides where a character belongs (desk, beside desk, couch); a behaviour
+// layer on top sends them on coffee runs, gossip, desk visits and stretches.
+
+const W = 960, H = 600;
+const canvas = document.getElementById('office');
+const ctx = canvas.getContext('2d');
+ctx.imageSmoothingEnabled = false;
+
+const COLORS = {
+  claude: { shirt: '#d97757', shirtDark: '#b25d40', collar: '#f3e3d3', accent: '#d97757' },
+  codex: { shirt: '#263040', shirtDark: '#1a212d', collar: '#3fb59a', accent: '#3fb59a' },
+  boss: { shirt: '#1f2436', shirtDark: '#151927', collar: '#f4f4f4', accent: '#e8b84a' },
+  working: '#5aa9ff', waiting: '#f5c542', done: '#7ad38a', idle: '#7c8196',
+};
+const SKIN = ['#f1c7a5', '#e0a880', '#c68a5f', '#9c6644', '#6f4a33', '#f6d8c0'];
+const HAIR = ['#2b1d14', '#5a3a22', '#a0622d', '#d9b26a', '#1c1c24', '#8c8c99', '#7a2e2e', '#3d2a52'];
+
+const BOSS_NAME = 'xai';
+
+const SAY = {
+  gossip: ['lunch?', 'did u see that PR?', 'lol', 'standup in 5', 'coffee later?', 'who broke prod?', 'TGIF!',
+    'new ticket again', 'so true', 'haha', 'merge conflict :(', 'ship it', 'nice!', 'meeting again?', 'ikr',
+    'deploy on friday?', 'weekend plans?', 'boss is coming', 'tests are green', 'refactor time'],
+  visit: ['got a sec?', 'quick q', 'review pls?', 'pair on this?', 'seen this bug?', 'which branch?'],
+  coffee: ['long run...', 'refill', 'waiting on it', 'coffee #3', 'build is slow'],
+  yawn: ['*yawn*', 'coffee...', 'so sleepy'],
+  bossWorking: ['ETA?', 'looks good', 'keep going!', 'status?', 'ship it!', 'need help?'],
+  bossDone: ['nice work!', 'great job', 'next task?', 'well done', 'review time'],
+  bossIdle: ['wake up!', 'break over?', 'really?', 'back to work'],
+  bossCoffee: ['espresso', 'black, no sugar', 'big day'],
+};
+const pick = arr => arr[Math.floor(Math.random() * arr.length)];
+
+// ---------- layout ----------
+const WALL = 100;
+const LOUNGE_Y = 420;
+const CORRIDOR_Y = 398;
+const DESK_ROWS = [172, 300];
+const DESK_COLS = { claude: [95, 250, 405], codex: [555, 710, 865] };
+const COUCH = {
+  claude: { x: 30, w: 220, seats: [70, 118, 166, 214] },
+  codex: { x: 630, w: 290, seats: [675, 735, 795, 855, 905] },
+};
+const COUCH_SEAT_Y = 520;
+const COFFEE_SPOTS = [{ x: 272, y: 496 }, { x: 298, y: 496 }, { x: 324, y: 496 }];
+const COOLER_SPOTS = [{ x: 356, y: 500 }, { x: 384, y: 500 }];
+const BOSS_DESK = { x: 500, y: 505 };
+const BOSS_SEAT = { x: 500, y: 519, pose: 'sit' };
+
+function deskSlots(team) {
+  const out = [];
+  for (const y of DESK_ROWS) for (const x of DESK_COLS[team]) out.push({ x, y });
+  return out;
+}
+const SLOTS = { claude: deskSlots('claude'), codex: deskSlots('codex') };
+
+// ---------- state ----------
+const people = new Map(); // id -> person (one per session)
+let data = null;
+let selectedId = null;
+let hoverId = null;
+let lastFetchOk = true;
+
+function hash(s) {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return h >>> 0;
+}
+
+function lookFor(id, team) {
+  const h = hash(id);
+  return {
+    team,
+    skin: SKIN[h % SKIN.length],
+    hair: HAIR[(h >>> 4) % HAIR.length],
+    style: (h >>> 9) % 3,
+    ...COLORS[team],
+  };
+}
+
+const boss = {
+  id: 'boss', team: 'boss', isBoss: true,
+  look: { team: 'boss', skin: SKIN[1], hair: '#1c1c24', style: 0, ...COLORS.boss },
+  agent: { status: 'boss', title: BOSS_NAME, project: 'Boss' },
+  path: [], t0: 0, x: BOSS_SEAT.x, y: BOSS_SEAT.y, pose: 'sit', goal: BOSS_SEAT,
+  act: null, cooldown: performance.now() + 60000,
+};
+
+function everyone() { return [...people.values(), boss]; }
+
+function freeSlot(team) {
+  const used = new Set([...people.values()].filter(p => p.team === team).map(p => p.slot));
+  for (let i = 0; i < SLOTS[team].length; i++) if (!used.has(i)) return i;
+  return 0;
+}
+
+function couchSeat(p) {
+  const idle = [...people.values()].filter(q => q.team === p.team && q.agent.status === 'idle')
+    .sort((a, b) => a.slot - b.slot);
+  const i = Math.max(0, idle.indexOf(p));
+  const seats = COUCH[p.team].seats;
+  if (i < seats.length) return { x: seats[i], y: COUCH_SEAT_Y, pose: 'couch' };
+  return { x: 60 + (i - seats.length) * 26 + (p.team === 'codex' ? 600 : 0), y: 580, pose: 'stand' };
+}
+
+function homeSpot(p) {
+  if (p.isBoss) return BOSS_SEAT;
+  const d = SLOTS[p.team][p.slot];
+  switch (p.agent.status) {
+    case 'working':
+    case 'waiting': return { x: d.x, y: d.y + 14, pose: 'sit' };
+    case 'done': return { x: d.x + 72, y: d.y + 52, pose: 'stand' };
+    default: return couchSeat(p);
+  }
+}
+
+function routeTo(p, t) {
+  const near = Math.abs(p.x - t.x) < 110 && Math.abs(p.y - t.y) < 70;
+  p.path = near ? [t] : [{ x: p.x, y: CORRIDOR_Y }, { x: t.x, y: CORRIDOR_Y }, t];
+  p.goal = t;
+}
+
+// ---------- behaviours ----------
+function say(p, line, ms = 2200, gold = false) { p.say = line; p.sayUntil = performance.now() + ms; p.sayGold = gold; }
+
+function startAct(p, kind, spot, dur, extra = {}) {
+  p.act = { kind, phase: 'going', dur, until: 0, started: performance.now(), ...extra };
+  routeTo(p, spot);
+}
+
+function endAct(p, cooldownMs = 8000 + Math.random() * 12000) {
+  const act = p.act;
+  p.act = null;
+  p.cooldown = performance.now() + cooldownMs;
+  if (act && act.kind === 'gossip') {
+    const q = act.partnerId === 'boss' ? boss : people.get(act.partnerId);
+    if (q && q.act && q.act.partnerId === p.id) endAct(q, cooldownMs);
+  }
+  routeTo(p, homeSpot(p));
+}
+
+function spotTaken(s, except) {
+  return everyone().some(q => q !== except && q.goal && Math.abs(q.goal.x - s.x) < 4 && Math.abs(q.goal.y - s.y) < 4);
+}
+function freeSpot(list, p) { return list.find(s => !spotTaken(s, p)) || list[0]; }
+
+function beside(q) {
+  if (q.isBoss) return { x: BOSS_DESK.x - 84, y: BOSS_DESK.y + 52, pose: 'stand' };
+  const st = q.agent.status;
+  if ((st === 'working' || st === 'waiting') && q.pose === 'sit') {
+    const d = SLOTS[q.team][q.slot];
+    return { x: d.x - 70, y: d.y + 52, pose: 'stand' };
+  }
+  if (q.pose === 'couch') return { x: q.x, y: q.y + 34, pose: 'stand' };
+  return { x: q.x - 30, y: q.y, pose: 'stand' };
+}
+
+function available(q, now) {
+  return !q.isBoss && !q.act && !q.path.length && now >= (q.cooldown || 0) &&
+    (q.agent.status === 'done' || q.agent.status === 'idle');
+}
+
+function startGossip(p, now) {
+  const others = [...people.values()].filter(q => q !== p && available(q, now));
+  if (!others.length) return false;
+  const same = others.filter(q => q.team === p.team);
+  const q = pick(same.length && Math.random() < 0.7 ? same : others);
+  let spots;
+  if (q.team === p.team && p.agent.status === 'done' && q.agent.status === 'done') {
+    const mx = (SLOTS[p.team][p.slot].x + SLOTS[q.team][q.slot].x) / 2;
+    spots = [{ x: mx - 15, y: CORRIDOR_Y + 6, pose: 'stand' }, { x: mx + 15, y: CORRIDOR_Y + 6, pose: 'stand' }];
+  } else {
+    spots = COOLER_SPOTS.map(s => ({ ...s, pose: 'stand' }));
+  }
+  const dur = 9000 + Math.random() * 6000;
+  startAct(p, 'gossip', spots[0], dur, { partnerId: q.id, leader: true, turn: 0, nextTalk: 0 });
+  startAct(q, 'gossip', spots[1], Infinity, { partnerId: p.id, leader: false });
+  return true;
+}
+
+function thinkAgent(p, now, wall) {
+  const a = p.agent;
+  const act = p.act;
+  if (act) {
+    if (act.phase === 'going' && now - act.started > 25000) return endAct(p); // got stuck
+    if (act.kind === 'coffee' && (a.lastActivity !== act.key || a.note)) return endAct(p); // tool finished: back to the desk
+    if (act.kind === 'gossip') {
+      const q = people.get(act.partnerId);
+      if (!q || !q.act || q.act.partnerId !== p.id) return endAct(p);
+      if (act.leader && act.phase === 'there' && q.act.phase === 'there' && now >= act.nextTalk) {
+        say(act.turn % 2 ? q : p, pick(SAY.gossip), 1800);
+        act.turn++;
+        act.nextTalk = now + 2000 + Math.random() * 900;
+      }
+    }
+    if (act.phase === 'there' && now > act.until) endAct(p);
+    return;
+  }
+  if (p.path.length || now < (p.cooldown || 0)) return;
+
+  const quiet = (wall - a.lastActivity) / 1000;
+  if (a.status === 'working') {
+    if (a.tool && !a.note && quiet > 20 && p.coffeeKey !== a.lastActivity) {
+      p.coffeeKey = a.lastActivity;
+      startAct(p, 'coffee', { ...freeSpot(COFFEE_SPOTS, p), pose: 'coffee' }, 120000, { key: a.lastActivity, line: pick(SAY.coffee) });
+    } else if (Math.random() < 0.006) {
+      const mates = [...people.values()].filter(q => q !== p && q.team === p.team && q.agent.status === 'working' && q.pose === 'sit' && !q.path.length);
+      if (mates.length && Math.random() < 0.5) startAct(p, 'visit', beside(pick(mates)), 5000, { line: pick(SAY.visit) });
+      else startAct(p, 'stretch', { x: p.x, y: p.y, pose: 'stretch' }, 2600);
+    }
+  } else if (a.status === 'done') {
+    if (Math.random() < 0.05) {
+      const r = Math.random();
+      if (r < 0.6 && startGossip(p, now)) return;
+      if (r < 0.85) startAct(p, 'cooler', { ...freeSpot(COOLER_SPOTS, p), pose: 'coffee' }, 7000, { line: 'water break' });
+      else p.cooldown = now + 10000;
+    }
+  } else if (a.status === 'idle') {
+    if (Math.random() < 0.004) startAct(p, 'break', { ...freeSpot(COFFEE_SPOTS, p), pose: 'coffee' }, 8000, { line: pick(SAY.yawn) });
+  }
+}
+
+// Your prompts, waiting for the boss to deliver them: [{ id, text }]
+const bossQueue = [];
+const ROUND_MS = () => 180000 + Math.random() * 120000; // random floor rounds every 3-5 minutes
+
+function queueDelivery(id, text) {
+  const job = bossQueue.find(j => j.id === id);
+  if (job) job.text = text; else bossQueue.push({ id, text });
+}
+
+function deliverNext(b) {
+  while (bossQueue.length) {
+    const job = bossQueue.shift();
+    const q = people.get(job.id);
+    if (!q) continue;
+    const d = SLOTS[q.team][q.slot];
+    b.act = null;
+    const line = '"' + shorten(job.text, 18) + '"';
+    startAct(b, 'deliver', { x: d.x - 70, y: d.y + 52, pose: 'stand' }, 3600, { line, targetId: q.id, gold: true });
+    return true;
+  }
+  return false;
+}
+
+function thinkBoss(now) {
+  const b = boss;
+  // a new prompt always wins: drop coffee or small talk and go deliver it
+  if (bossQueue.length && !(b.act && b.act.kind === 'deliver')) { deliverNext(b); return; }
+  if (b.act) {
+    if (b.act.phase === 'going' && now - b.act.started > 25000) { if (!deliverNext(b)) endAct(b, ROUND_MS()); return; }
+    if (b.act.phase === 'there' && now > b.act.until) {
+      if (b.act.kind === 'deliver' && deliverNext(b)) return; // straight on to the next order
+      endAct(b, ROUND_MS());
+    }
+    return;
+  }
+  if (b.path.length || now < b.cooldown) return;
+  const team = [...people.values()].filter(q => !q.path.length && !q.act);
+  if (team.length && Math.random() < 0.75) {
+    const q = pick(team);
+    const st = q.agent.status;
+    const line = st === 'idle' ? pick(SAY.bossIdle) : st === 'done' ? pick(SAY.bossDone) : pick(SAY.bossWorking);
+    startAct(b, 'inspect', beside(q), 4500, { line, targetId: q.id });
+  } else {
+    startAct(b, 'coffee', { ...freeSpot(COFFEE_SPOTS, b), pose: 'coffee' }, 6000, { line: pick(SAY.bossCoffee) });
+  }
+}
+
+function think() {
+  const now = performance.now(), wall = Date.now();
+  for (const p of people.values()) thinkAgent(p, now, wall);
+  thinkBoss(now);
+}
+setInterval(think, 500);
+
+function onArrive(p) {
+  p.pose = p.goal.pose;
+  const act = p.act;
+  if (!act || act.phase !== 'going') return;
+  const now = performance.now();
+  act.phase = 'there';
+  act.until = now + act.dur;
+  if (act.line) say(p, act.line, act.gold ? act.dur : Math.min(act.dur, 2600), !!act.gold);
+  if (act.kind === 'deliver') {
+    const q = people.get(act.targetId);
+    if (q) setTimeout(() => say(q, pick(['on it!', 'yes boss', 'will do', 'right away', 'got it'])), 1700);
+  }
+  if (act.kind === 'inspect') {
+    const q = people.get(act.targetId);
+    if (q) setTimeout(() => say(q, q.agent.status === 'idle' ? 'oh! hi boss' : pick(['on it!', 'yes boss', 'almost done', 'thanks!'])), 1500);
+  }
+  if (act.kind === 'visit') {
+    const mates = [...people.values()].filter(q => q.pose === 'sit' && Math.hypot(q.x - p.x, q.y - p.y) < 110 && q !== p);
+    if (mates[0]) setTimeout(() => say(mates[0], pick(['sure', 'one sec', 'lgtm', 'try again?'])), 1600);
+  }
+}
+
+let firstSync = true;
+function sync(list) {
+  const seen = new Set();
+  const wall = Date.now();
+  for (const a of list) {
+    seen.add(a.id);
+    let p = people.get(a.id);
+    if (!p) {
+      p = { id: a.id, team: a.team, look: lookFor(a.id, a.team), agent: a, path: [], t0: Math.random() * 1000, act: null, cooldown: performance.now() + Math.random() * 15000 };
+      p.slot = freeSlot(a.team);
+      people.set(a.id, p);
+      const s = homeSpot(p);
+      Object.assign(p, { x: s.x, y: s.y, pose: s.pose, goal: s });
+      // a brand-new session that just got its first prompt
+      if (!firstSync && a.promptAt && wall - Date.parse(a.promptAt) < 60000) queueDelivery(a.id, a.lastPrompt);
+      continue;
+    }
+    const prev = p.agent.status;
+    const prevPromptAt = p.agent.promptAt;
+    p.agent = a;
+    if (a.promptAt && a.promptAt !== prevPromptAt && a.lastPrompt) queueDelivery(a.id, a.lastPrompt);
+    if (prev !== a.status) {
+      if (p.act) endAct(p, 4000); else routeTo(p, homeSpot(p));
+      if (prev === 'working' && a.status === 'done') say(p, 'done!', 2500);
+    }
+  }
+  for (const id of [...people.keys()]) {
+    if (seen.has(id)) continue;
+    const p = people.get(id);
+    if (p.act) endAct(p);
+    people.delete(id);
+  }
+  firstSync = false;
+  // couch seating can shift when someone else arrives or leaves
+  for (const p of people.values()) {
+    if (p.agent.status !== 'idle' || p.path.length || p.act) continue;
+    const s = homeSpot(p);
+    if (Math.abs(s.x - p.goal.x) > 1 || Math.abs(s.y - p.goal.y) > 1) routeTo(p, s);
+  }
+}
+
+// ---------- drawing primitives ----------
+function rect(x, y, w, h, c) { ctx.fillStyle = c; ctx.fillRect(Math.round(x), Math.round(y), w, h); }
+
+function roundRect(x, y, w, h, r, fill, stroke) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = 2; ctx.stroke(); }
+}
+
+function text(str, x, y, { size = 11, color = '#fff', align = 'center', bold = true } = {}) {
+  ctx.font = `${bold ? 'bold ' : ''}${size}px Consolas, "Courier New", monospace`;
+  ctx.textAlign = align; ctx.textBaseline = 'middle'; ctx.fillStyle = color;
+  ctx.fillText(str, x, y);
+}
+
+function shorten(s, n) { s = String(s || ''); return s.length > n ? s.slice(0, n - 1) + '…' : s; }
+
+// ---------- static room (cached) ----------
+let roomCanvas = null, roomHour = -1;
+
+function skyFor(hour) {
+  if (hour >= 7 && hour < 16) return ['#8fd3ff', '#cdeeff'];
+  if (hour >= 16 && hour < 19) return ['#f4a261', '#ffd6a5'];
+  if (hour >= 5 && hour < 7) return ['#f7b2a1', '#ffe3c2'];
+  return ['#16213e', '#2a3a6b'];
+}
+
+function buildRoom(hour) {
+  const c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  const g = c.getContext('2d');
+  const R = (x, y, w, h, col) => { g.fillStyle = col; g.fillRect(x, y, w, h); };
+
+  // wall
+  R(0, 0, W, WALL, '#41455c');
+  R(0, WALL - 10, W, 10, '#2f3245');
+  const [sky1, sky2] = skyFor(hour);
+  const night = hour < 5 || hour >= 19;
+  for (const wx of [40, 340, 530, 810]) {
+    R(wx - 4, 16, 98, 58, '#2a2d3d');
+    const grd = g.createLinearGradient(0, 20, 0, 70);
+    grd.addColorStop(0, sky1); grd.addColorStop(1, sky2);
+    g.fillStyle = grd; g.fillRect(wx, 20, 90, 50);
+    if (night) for (let i = 0; i < 6; i++) R(wx + ((i * 37 + wx) % 84) + 3, 24 + ((i * 23 + wx) % 40), 2, 2, '#fff8');
+    else { R(wx + 14, 38, 26, 6, '#ffffffcc'); R(wx + 20, 33, 14, 6, '#ffffffcc'); }
+    R(wx + 43, 20, 4, 50, '#2a2d3d'); R(wx, 43, 90, 4, '#2a2d3d');
+  }
+  // team plaques
+  const plaque = (x, label, col) => {
+    g.fillStyle = '#1e2030'; g.fillRect(x - 74, 30, 148, 30);
+    g.fillStyle = col; g.fillRect(x - 70, 34, 140, 22);
+    g.font = 'bold 13px Consolas, monospace'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillStyle = '#fff'; g.fillText(label, x, 45);
+  };
+  plaque(250, 'CLAUDE CODE', '#c4664a');
+  plaque(710, 'CODEX', '#2d8f78');
+
+  // floors
+  g.save(); g.beginPath(); g.rect(0, WALL, 480, LOUNGE_Y - WALL); g.clip();
+  for (let y = WALL; y < LOUNGE_Y; y += 18) {
+    for (let x = 0; x < 480 + 72; x += 72) {
+      const off = ((y / 18) % 2) * 36;
+      R(x - off, y, 72, 18, ((x + y) / 18) % 3 === 0 ? '#b3855a' : '#bb8d61');
+      R(x - off, y + 17, 72, 1, '#9c7149');
+      R(x - off + 71, y, 1, 18, '#9c7149');
+    }
+  }
+  g.restore();
+  for (let y = WALL; y < LOUNGE_Y; y += 40) {
+    for (let x = 480; x < W; x += 40) {
+      R(x, y, 40, 40, ((x + y) / 40) % 2 ? '#a7b8bd' : '#9fb1b6');
+      R(x, y, 40, 1, '#8ea0a5'); R(x, y, 1, 40, '#8ea0a5');
+    }
+  }
+  // lounge carpet
+  R(0, LOUNGE_Y, W, H - LOUNGE_Y, '#3e4766');
+  for (let y = LOUNGE_Y; y < H; y += 8) for (let x = (y / 8) % 2 * 8; x < W; x += 16) R(x, y, 2, 2, '#46507355');
+  R(0, LOUNGE_Y, W, 4, '#323a55');
+  g.font = 'bold 11px Consolas, monospace'; g.textAlign = 'center'; g.fillStyle = '#ffffff55';
+  g.fillText('LOUNGE', 140, H - 12);
+  g.fillText('LOUNGE', 775, H - 12);
+
+  // partition between teams
+  R(476, WALL, 8, CORRIDOR_Y - WALL - 30, '#8fb3c288');
+  R(474, WALL, 2, CORRIDOR_Y - WALL - 30, '#5d7380'); R(484, WALL, 2, CORRIDOR_Y - WALL - 30, '#5d7380');
+
+  // rugs under couches
+  for (const team of ['claude', 'codex']) {
+    const { x, w } = COUCH[team];
+    R(x - 10, 470, w + 20, 86, team === 'claude' ? '#7a4b3a' : '#2f5f58');
+    R(x - 4, 476, w + 8, 74, team === 'claude' ? '#8a5844' : '#376c64');
+  }
+
+  // couches (back part; seat cushions drawn per frame so sitters overlap correctly)
+  for (const team of ['claude', 'codex']) {
+    const cx = COUCH[team].x, w = COUCH[team].w;
+    const base = team === 'claude' ? '#9b4f38' : '#2c4f6b';
+    const hi = team === 'claude' ? '#b8664c' : '#3b6787';
+    R(cx, 470, w, 34, base); R(cx + 4, 474, w - 8, 26, hi);
+  }
+
+  // coffee bar + water cooler
+  R(258, 440, 140, 34, '#5b4636'); R(258, 440, 140, 6, '#7a604b');
+  R(266, 412, 34, 30, '#2b2b33'); R(270, 416, 26, 12, '#44444f'); R(278, 432, 10, 8, '#fff');
+  R(312, 424, 14, 16, '#e9e3d8'); R(328, 428, 4, 8, '#e9e3d8');
+  R(358, 404, 26, 36, '#cfe6f3'); R(362, 396, 18, 10, '#7fc4e8'); R(360, 420, 22, 2, '#9ab');
+  g.font = 'bold 9px Consolas, monospace'; g.fillStyle = '#ffffff99'; g.fillText('COFFEE', 328, 465);
+
+  // boss office: rug, glass walls, high-back chair
+  R(410, 428, 182, 168, '#4a2c3a');
+  R(416, 434, 170, 156, '#5a3446');
+  g.strokeStyle = '#c9a24a'; g.lineWidth = 2; g.strokeRect(422, 440, 158, 144);
+  g.fillStyle = '#bfe3f055';
+  g.fillRect(406, 424, 64, 5); g.fillRect(532, 424, 64, 5); // front glass with a door gap
+  g.fillRect(406, 424, 5, 172); g.fillRect(591, 424, 5, 172);
+  g.fillStyle = '#8fb3c2'; g.fillRect(406, 424, 2, 172); g.fillRect(594, 424, 2, 172);
+  R(452, 412, 96, 14, '#2a1f17');
+  g.font = 'bold 10px Consolas, monospace'; g.fillStyle = '#e8b84a'; g.textAlign = 'center';
+  g.fillText(`${BOSS_NAME.toUpperCase()} · BOSS`, 500, 419);
+  R(BOSS_DESK.x - 22, BOSS_DESK.y - 50, 44, 48, '#3a1d1d'); R(BOSS_DESK.x - 18, BOSS_DESK.y - 46, 36, 40, '#5a2a2a');
+  R(BOSS_DESK.x - 18, BOSS_DESK.y - 46, 36, 4, '#6e3636');
+
+  // plants
+  const plant = (x, y) => {
+    R(x - 10, y, 20, 18, '#8c5a3c'); R(x - 12, y - 2, 24, 4, '#a66d49');
+    g.fillStyle = '#3f8f4f';
+    for (const [dx, dy, s] of [[-10, -14, 12], [2, -18, 12], [-4, -26, 10], [-14, -6, 9], [6, -8, 10]]) g.fillRect(x + dx, y + dy, s, s);
+    g.fillStyle = '#56a866'; g.fillRect(x - 2, y - 22, 6, 6); g.fillRect(x - 10, y - 10, 5, 5);
+  };
+  plant(20, WALL + 6); plant(940, WALL + 6); plant(470, CORRIDOR_Y - 18); plant(12, 440); plant(942, 440);
+  plant(572, 470);
+
+  // desk chairs
+  for (const team of ['claude', 'codex']) for (const d of SLOTS[team]) drawChair(g, d.x, d.y);
+  return c;
+}
+
+function drawChair(g, x, y) {
+  g.fillStyle = '#2a2c38'; g.fillRect(x - 15, y - 34, 30, 30);
+  g.fillStyle = '#3a3d4d'; g.fillRect(x - 12, y - 31, 24, 24);
+}
+
+function drawDesk(d, person, t) {
+  const { x, y } = d;
+  rect(x - 57, y, 114, 28, '#7a5a40');
+  rect(x - 57, y, 114, 4, '#94704f');
+  rect(x - 57, y + 28, 114, 22, '#5e4430');
+  rect(x - 53, y + 50, 6, 10, '#4a3626'); rect(x + 47, y + 50, 6, 10, '#4a3626');
+  // monitor (seen from behind): glows while the session is working, even if its owner went for coffee
+  const status = person ? person.agent.status : null;
+  const on = status === 'working' || status === 'waiting';
+  rect(x + 22, y - 22, 34, 24, '#2b2d36');
+  rect(x + 36, y + 2, 6, 6, '#2b2d36');
+  if (on) {
+    const glow = status === 'waiting' ? COLORS.waiting : COLORS.working;
+    ctx.globalAlpha = 0.35 + 0.15 * Math.sin(t / 12);
+    rect(x + 18, y - 26, 42, 4, glow); rect(x + 18, y - 26, 4, 30, glow);
+    ctx.globalAlpha = 1;
+  }
+  // keyboard + mug (the mug leaves with its owner on a coffee run)
+  rect(x - 14, y + 8, 28, 8, '#d9d9df'); rect(x - 12, y + 10, 24, 1, '#b5b5bd'); rect(x - 12, y + 13, 24, 1, '#b5b5bd');
+  const team = d.team;
+  const away = person && person.act && (person.act.kind === 'coffee' || person.act.kind === 'break');
+  if (!away) {
+    rect(x - 44, y + 4, 10, 12, team === 'claude' ? '#f3e3d3' : '#cfe8e1');
+    rect(x - 34, y + 7, 3, 5, team === 'claude' ? '#f3e3d3' : '#cfe8e1');
+  }
+  if (on && status === 'working' && !away) {
+    ctx.globalAlpha = 0.5;
+    const s = (t / 6) % 12;
+    rect(x - 41, y - s, 2, 4, '#fff'); rect(x - 38, y - ((s + 6) % 12), 2, 4, '#fff');
+    ctx.globalAlpha = 1;
+  }
+  // name plate
+  if (person) {
+    rect(x - 46, y + 32, 92, 14, '#2a1f17');
+    text(shorten(person.agent.project, 13), x, y + 39.5, { size: 10, color: team === 'claude' ? '#ffc9b3' : '#b8f0e2' });
+  }
+}
+
+function drawBossDesk(t) {
+  const { x, y } = BOSS_DESK;
+  rect(x - 70, y, 140, 30, '#4a2a1a');
+  rect(x - 70, y, 140, 4, '#6b4029');
+  rect(x - 70, y + 30, 140, 24, '#33190f');
+  rect(x - 64, y + 54, 8, 10, '#26120a'); rect(x + 56, y + 54, 8, 10, '#26120a');
+  // laptop, gold mug, trophy, papers
+  rect(x + 22, y - 18, 32, 20, '#c3c7cf'); rect(x + 24, y - 16, 28, 16, '#aeb3bd'); rect(x + 18, y + 2, 40, 4, '#9aa0aa');
+  if (boss.pose === 'sit' && !boss.path.length) {
+    ctx.globalAlpha = 0.3 + 0.1 * Math.sin(t / 14);
+    rect(x + 18, y - 22, 40, 3, '#9fd0ff');
+    ctx.globalAlpha = 1;
+  }
+  if (!(boss.act && boss.act.kind === 'coffee')) { rect(x - 52, y + 4, 10, 12, '#e8b84a'); rect(x - 42, y + 7, 3, 5, '#e8b84a'); }
+  rect(x - 30, y + 6, 20, 14, '#f4f1ea'); rect(x - 28, y + 9, 14, 1, '#c9c4b8'); rect(x - 28, y + 12, 12, 1, '#c9c4b8');
+  rect(x - 4, y - 10, 10, 4, '#e8b84a'); rect(x - 1, y - 6, 4, 8, '#e8b84a'); rect(x - 4, y + 2, 10, 3, '#c9a24a');
+  // name plate
+  rect(x - 44, y + 35, 88, 14, '#1a0d07');
+  text(`${BOSS_NAME.toUpperCase()} · BOSS`, x, y + 42.5, { size: 10, color: '#e8b84a' });
+}
+
+// ---------- people ----------
+function drawPerson(p, t) {
+  const S = 3, L = p.look;
+  const pose = p.path.length ? 'walk' : p.pose;
+  const frame = Math.floor((t + p.t0) / 8) % 4;
+  const bob = pose === 'walk' && frame % 2 ? -1 : 0;
+  const ox = Math.round(p.x - 15);
+  const oy = Math.round(p.y - (pose === 'couch' ? 42 : 48) + bob);
+  const px = (ux, uy, w, h, c) => rect(ox + ux * S, oy + uy * S, w * S, h * S, c);
+  const status = p.agent.status;
+  const asleep = status === 'idle' && pose === 'couch';
+  const headShift = asleep ? (Math.floor((t + p.t0) / 90) % 2 ? 1 : 0) : 0;
+
+  // shadow / selection ring
+  if (p.id === selectedId || p.id === hoverId) {
+    ctx.globalAlpha = p.id === selectedId ? 0.55 + 0.25 * Math.sin(t / 10) : 0.35;
+    ctx.fillStyle = L.accent;
+    ctx.beginPath(); ctx.ellipse(p.x, p.y + 1, 20, 6, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.globalAlpha = 1;
+  } else if (pose !== 'sit') {
+    ctx.fillStyle = 'rgba(0,0,0,.22)';
+    ctx.beginPath(); ctx.ellipse(p.x, p.y + 1, 14, 4, 0, 0, Math.PI * 2); ctx.fill();
+  }
+
+  // legs
+  const pants = p.isBoss ? '#1a1e2c' : '#3a3f55';
+  if (pose === 'couch') {
+    px(2, 11, 6, 2, pants); px(2, 13, 2, 1, '#22242e'); px(6, 13, 2, 1, '#22242e');
+  } else if (pose !== 'sit') {
+    const a = pose === 'walk' ? [0, 1, 0, -1][frame] : 0;
+    px(2, 11, 3, 4 + a, pants); px(5, 11, 3, 4 - a, pants);
+    px(2, 15 + a, 3, 1, '#22242e'); px(5, 15 - a, 3, 1, '#22242e');
+  }
+  // body
+  px(1, 6, 8, 5, L.shirt);
+  px(3, 6, 4, 1, L.collar);
+  if (L.team === 'codex') px(1, 8, 8, 1, L.collar);
+  if (p.isBoss) { px(4.5, 6, 1, 4, '#c0392b'); px(2, 7, 1, 3, '#2c3350'); px(7, 7, 1, 3, '#2c3350'); }
+  // arms
+  const typing = pose === 'sit' && (status === 'working' || (p.isBoss && Math.floor((t + 300) / 240) % 2 === 0));
+  const up = frame % 2;
+  if (typing) {
+    px(0, 6, 1, 3, L.shirtDark); px(9, 6, 1, 3, L.shirtDark);
+    px(1, 9 - up, 2, 1, L.skin); px(7, 9 - (1 - up), 2, 1, L.skin);
+  } else if (pose === 'stretch') {
+    px(0, 1, 1, 5, L.shirtDark); px(9, 1, 1, 5, L.shirtDark);
+    px(0, 0, 1, 1, L.skin); px(9, 0, 1, 1, L.skin);
+  } else if (pose === 'coffee') {
+    const sip = Math.floor((t + p.t0) / 60) % 3 === 0;
+    px(0, 6, 1, 4, L.shirtDark); px(0, 10, 1, 1, L.skin);
+    px(9, 6, 1, sip ? 2 : 3, L.shirtDark);
+    const my = sip ? 5 : 8;
+    px(8, my, 2, 2, p.isBoss ? '#e8b84a' : '#f4f1ea'); px(10, my + 0.3, 0.6, 1, p.isBoss ? '#e8b84a' : '#f4f1ea');
+    ctx.globalAlpha = 0.6;
+    const s = ((t + p.t0) / 5) % 9;
+    rect(ox + 8.5 * S, oy + (my - 1) * S - s, 2, 3, '#ffffff');
+    ctx.globalAlpha = 1;
+  } else if (((status === 'done' && pose === 'stand' && !p.act) || (p.say && performance.now() < p.sayUntil)) &&
+    Math.floor((t + p.t0) / 30) % 3 === 0) {
+    px(0, 6, 1, 4, L.shirtDark); px(0, 10, 1, 1, L.skin);
+    px(9, 3, 1, 4, L.shirtDark); px(9, 2, 1, 1, L.skin); // wave / gesture
+  } else {
+    const sw = pose === 'walk' ? [0, 1, 0, -1][frame] : 0;
+    px(0, 6 + Math.max(0, sw), 1, 4, L.shirtDark); px(9, 6 + Math.max(0, -sw), 1, 4, L.shirtDark);
+    px(0, 10 + Math.max(0, sw), 1, 1, L.skin); px(9, 10 + Math.max(0, -sw), 1, 1, L.skin);
+  }
+  // head
+  const hx = headShift;
+  px(2 + hx, 1, 6, 5, L.skin);
+  px(2 + hx, 0, 6, 1, L.hair); px(1 + hx, 1, 8, 1, L.hair);
+  if (L.style === 0) { px(1 + hx, 2, 1, 1, L.hair); px(8 + hx, 2, 1, 1, L.hair); }
+  if (L.style === 1) { px(1 + hx, 2, 1, 4, L.hair); px(8 + hx, 2, 1, 4, L.hair); }
+  if (L.style === 2) { px(4 + hx, -1, 2, 1, L.hair); px(1 + hx, 2, 1, 2, L.hair); }
+  if (p.isBoss) { // gold crown
+    px(3, -1, 4, 1, '#e8b84a'); px(3, -2, 1, 1, '#e8b84a'); px(4.5, -2, 1, 1, '#e8b84a'); px(6, -2, 1, 1, '#e8b84a');
+  }
+  // face
+  const blink = Math.floor((t + p.t0) / 4) % 50 === 0;
+  if (p.isBoss) { px(2.6, 2.8, 2, 1, '#111'); px(5.4, 2.8, 2, 1, '#111'); px(4.6, 3, 0.8, 0.4, '#111'); } // shades
+  else if (asleep || blink) { px(3 + hx, 3.5, 1, 0.34, '#2a1b14'); px(6 + hx, 3.5, 1, 0.34, '#2a1b14'); }
+  else { px(3 + hx, 3, 1, 1, '#2a1b14'); px(6 + hx, 3, 1, 1, '#2a1b14'); }
+  if (status === 'done' || p.isBoss) { px(4 + hx, 4.6, 2, 0.4, '#8a4a3a'); px(3.6 + hx, 4.3, 0.4, 0.4, '#8a4a3a'); px(6 + hx, 4.3, 0.4, 0.4, '#8a4a3a'); }
+  else px(4 + hx, 4.6, 2, 0.34, '#8a4a3a');
+
+  p.hit = { x: ox - 4, y: oy - 4, w: 38, h: (pose === 'sit' ? 40 : 54) };
+}
+
+function bubble(p, top, label, border, bounce = 0, fill = '#ffffff', color = '#222') {
+  ctx.font = 'bold 11px Consolas, monospace';
+  const w = Math.max(28, ctx.measureText(label).width + 12);
+  const bx = Math.max(2, Math.min(W - w - 2, p.x - w / 2)), by = top - 20 + bounce;
+  roundRect(bx, by, w, 18, 5, fill, border);
+  rect(p.x - 3, by + 18, 6, 3, fill);
+  text(label, bx + w / 2, by + 9.5, { size: 11, color });
+}
+
+function drawBubble(p, t) {
+  const pose = p.path.length ? 'walk' : p.pose;
+  const top = p.y - (pose === 'couch' ? 42 : 48) - (p.isBoss ? 14 : 10);
+  if (p.say && performance.now() < p.sayUntil) {
+    const len = p.sayGold ? 22 : 18;
+    return bubble(p, top, shorten(p.say, len), p.sayGold ? '#e8b84a' : '#9aa0b5', 0, p.sayGold ? '#fff6dd' : '#ffffff');
+  }
+  if (p.isBoss || pose === 'walk') return;
+  const a = p.agent;
+  if (a.status === 'idle') {
+    if (pose !== 'couch') return;
+    const k = ((t + p.t0) / 40) % 3;
+    ctx.globalAlpha = 0.85;
+    text('z', p.x + 12 + k * 4, top - k * 6, { size: 10 + k * 2, color: '#cfd6ff' });
+    ctx.globalAlpha = 1;
+    return;
+  }
+  let label, col;
+  if (a.status === 'working') {
+    if (a.note) { label = '? ' + (a.tool || 'busy'); col = COLORS.waiting; }
+    else if (a.tool) { label = a.tool; col = COLORS.working; }
+    else { label = '.'.repeat(1 + Math.floor(t / 15) % 3).padEnd(3, ' '); col = COLORS.working; }
+  } else if (a.status === 'waiting') { label = '? needs you'; col = COLORS.waiting; }
+  else { label = '! done'; col = COLORS.done; }
+  bubble(p, top, shorten(label, 14), col, a.status !== 'working' ? Math.round(Math.sin(t / 8) * 2) : 0);
+}
+
+function drawCouchCushions(team) {
+  const c = COUCH[team];
+  const base = team === 'claude' ? '#a95a41' : '#335a79';
+  const arm = team === 'claude' ? '#8a4632' : '#264660';
+  rect(c.x, 504, c.w, 22, base);
+  rect(c.x - 8, 480, 14, 46, arm); rect(c.x + c.w - 6, 480, 14, 46, arm);
+}
+
+// ---------- loop ----------
+let tick = 0;
+function step() {
+  for (const p of everyone()) {
+    if (!p.path.length) continue;
+    const n = p.path[0];
+    const dx = n.x - p.x, dy = n.y - p.y, dist = Math.hypot(dx, dy);
+    const sp = p.isBoss ? 1.5 : 1.8;
+    if (dist <= sp) { p.x = n.x; p.y = n.y; p.path.shift(); if (!p.path.length) onArrive(p); }
+    else { p.x += dx / dist * sp; p.y += dy / dist * sp; }
+  }
+}
+
+function render() {
+  tick++;
+  step();
+  const hour = new Date().getHours();
+  if (!roomCanvas || hour !== roomHour) { roomCanvas = buildRoom(hour); roomHour = hour; }
+  ctx.drawImage(roomCanvas, 0, 0);
+
+  // wall clock
+  const now = new Date();
+  const cx = 480, cy = 50;
+  ctx.fillStyle = '#f4f1ea'; ctx.beginPath(); ctx.arc(cx, cy, 20, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#2a2d3d'; ctx.lineWidth = 3; ctx.stroke();
+  const hand = (ang, len, w) => { ctx.lineWidth = w; ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.sin(ang) * len, cy - Math.cos(ang) * len); ctx.stroke(); };
+  hand(((now.getHours() % 12) + now.getMinutes() / 60) / 12 * Math.PI * 2, 10, 3);
+  hand(now.getMinutes() / 60 * Math.PI * 2, 15, 2);
+
+  // depth-sorted scene
+  const items = [];
+  for (const team of ['claude', 'codex']) {
+    SLOTS[team].forEach((d, i) => {
+      const owner = [...people.values()].find(p => p.team === team && p.slot === i);
+      items.push({ y: d.y + 40, draw: () => drawDesk({ ...d, team }, owner, tick) });
+    });
+    items.push({ y: 506, draw: () => drawCouchCushions(team) });
+  }
+  items.push({ y: BOSS_DESK.y + 40, draw: () => drawBossDesk(tick) });
+  for (const p of everyone()) {
+    const pose = p.path.length ? 'walk' : p.pose;
+    const y = pose === 'couch' ? 530 : pose === 'sit' ? p.y - 30 : p.y;
+    items.push({ y, draw: () => drawPerson(p, tick) });
+  }
+  items.sort((a, b) => a.y - b.y).forEach(i => i.draw());
+  for (const p of everyone()) drawBubble(p, tick);
+
+  // night dimming
+  if (hour < 6 || hour >= 19) { ctx.fillStyle = 'rgba(12,14,40,.18)'; ctx.fillRect(0, 0, W, H); }
+
+  if (!lastFetchOk) {
+    roundRect(W / 2 - 170, H / 2 - 22, 340, 44, 8, 'rgba(20,20,28,.92)', '#f5c542');
+    text('Lost contact with the office server', W / 2, H / 2, { size: 13, color: '#f5c542' });
+  } else if (data && !data.agents.length) {
+    roundRect(W / 2 - 200, 230, 400, 50, 8, 'rgba(20,20,28,.85)');
+    text('Nobody is in yet.', W / 2, 246, { size: 13 });
+    text(`Start Claude Code or Codex and they'll take a desk.`, W / 2, 265, { size: 11, color: '#b9bdcc', bold: false });
+  }
+  requestAnimationFrame(render);
+}
+
+// ---------- side panel ----------
+const listEl = document.getElementById('list');
+const summaryEl = document.getElementById('summary');
+const footEl = document.getElementById('foot');
+const tipEl = document.getElementById('tip');
+
+const STATUS_LABEL = { working: 'Working', waiting: 'Needs you', done: 'Finished', idle: 'Idle' };
+const ORDER = { waiting: 0, working: 1, done: 2, idle: 3 };
+const ACT_LABEL = { coffee: 'On a coffee run while the tool runs', gossip: 'Chatting with a teammate', visit: "At a teammate's desk",
+  stretch: 'Stretching', cooler: 'At the water cooler', break: 'Getting a coffee' };
+
+function ago(ms) {
+  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (s < 60) return s < 10 ? 'just now' : `${s}s ago`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m}m ago`;
+  return `${Math.round(m / 60)}h ago`;
+}
+
+function el(tag, cls, txt) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (txt != null) e.textContent = txt;
+  return e;
+}
+
+function renderPanel() {
+  if (!data) return;
+  const agents = data.agents;
+  const count = s => agents.filter(a => a.status === s).length;
+  const needYou = count('waiting') + count('done');
+  summaryEl.textContent = agents.length
+    ? `${count('working')} working · ${needYou} waiting on you · ${count('idle')} idle`
+    : 'No sessions in the last ' + data.activeHours + ' hours';
+  document.title = needYou ? `(${needYou}) Virtual Office` : 'Virtual Office';
+
+  const scroll = listEl.scrollTop;
+  listEl.replaceChildren();
+  for (const team of ['claude', 'codex']) {
+    const name = team === 'claude' ? 'Claude Code' : 'Codex';
+    const members = agents.filter(a => a.team === team)
+      .sort((a, b) => ORDER[a.status] - ORDER[b.status] || b.lastActivity - a.lastActivity);
+    listEl.append(el('div', 'team-head ' + team, `${name} · ${members.length}`));
+    if (!members.length) {
+      listEl.append(el('div', 'empty', data.sources[team] ? `No ${name} sessions in the last ${data.activeHours} hours.` : `${name} logs not found on this computer.`));
+      continue;
+    }
+    for (const a of members) {
+      const card = el('div', `card ${a.status}${a.id === selectedId ? ' sel' : ''}`);
+      card.dataset.id = a.id;
+      const top = el('div', 'top');
+      top.append(el('div', 'title', a.title), el('div', 'ago', ago(a.lastActivity)));
+      card.append(top);
+      const meta = el('div', 'meta');
+      meta.append(el('span', 'badge ' + a.status, STATUS_LABEL[a.status]), document.createTextNode(`  ${a.project}${a.model ? ' · ' + a.model : ''}`));
+      card.append(meta);
+      if (a.status === 'working') card.append(el('div', 'doing', a.tool ? `Using ${a.tool}${a.toolDetail ? ': ' + a.toolDetail : ''}` : 'Thinking…'));
+      if (a.note) card.append(el('div', 'note', a.note));
+      if (a.lastPrompt) { const l = el('div', 'line'); l.append(el('span', 'who', 'You: '), document.createTextNode(a.lastPrompt)); card.append(l); }
+      if (a.lastMessage) { const l = el('div', 'line'); l.append(el('span', 'who', (team === 'claude' ? 'Claude' : 'Codex') + ': '), document.createTextNode(a.lastMessage)); card.append(l); }
+      card.addEventListener('click', () => { selectedId = selectedId === a.id ? null : a.id; renderPanel(); });
+      listEl.append(card);
+    }
+  }
+  listEl.scrollTop = scroll;
+  footEl.replaceChildren(
+    document.createTextNode('Reads '), el('code', null, '~/.claude/projects'), document.createTextNode(' and '),
+    el('code', null, '~/.codex/sessions'), document.createTextNode(` on this computer only. Sessions from the last ${data.activeHours}h; idle after ${data.idleMinutes} min.`));
+}
+
+// ---------- interaction ----------
+function canvasPoint(ev) {
+  const r = canvas.getBoundingClientRect();
+  return { x: (ev.clientX - r.left) * (W / r.width), y: (ev.clientY - r.top) * (H / r.height) };
+}
+function personAt(pt) {
+  let best = null;
+  for (const p of everyone()) {
+    const h = p.hit;
+    if (h && pt.x >= h.x && pt.x <= h.x + h.w && pt.y >= h.y && pt.y <= h.y + h.h) if (!best || p.y > best.y) best = p;
+  }
+  return best;
+}
+canvas.addEventListener('mousemove', ev => {
+  const p = personAt(canvasPoint(ev));
+  hoverId = p ? p.id : null;
+  canvas.style.cursor = p ? 'pointer' : 'default';
+  if (!p) { tipEl.hidden = true; return; }
+  if (p.isBoss) {
+    tipEl.replaceChildren(el('b', null, BOSS_NAME), el('div', 'muted', 'The Boss'));
+  } else {
+    const a = p.agent;
+    tipEl.replaceChildren(el('b', null, a.title), el('div', 'muted', `${a.team === 'claude' ? 'Claude Code' : 'Codex'} · ${a.project} · ${STATUS_LABEL[a.status]}`));
+    if (a.status === 'working') tipEl.append(el('div', null, a.tool ? `${a.tool}${a.toolDetail ? ': ' + a.toolDetail : ''}` : 'Thinking…'));
+    if (p.act && ACT_LABEL[p.act.kind]) tipEl.append(el('div', 'muted', ACT_LABEL[p.act.kind]));
+  }
+  const stage = document.getElementById('stage').getBoundingClientRect();
+  tipEl.style.left = (ev.clientX - stage.left + 14) + 'px';
+  tipEl.style.top = (ev.clientY - stage.top + 14) + 'px';
+  tipEl.hidden = false;
+});
+canvas.addEventListener('mouseleave', () => { hoverId = null; tipEl.hidden = true; });
+canvas.addEventListener('click', ev => {
+  const p = personAt(canvasPoint(ev));
+  selectedId = p ? p.id : null;
+  renderPanel();
+  if (p && !p.isBoss) { const c = listEl.querySelector(`[data-id="${CSS.escape(p.id)}"]`); if (c) c.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }
+});
+
+// ---------- polling ----------
+async function poll() {
+  try {
+    const r = await fetch('/api/agents', { cache: 'no-store' });
+    if (!r.ok) throw new Error(r.status);
+    data = await r.json();
+    lastFetchOk = true;
+    sync(data.agents);
+    renderPanel();
+  } catch {
+    lastFetchOk = false;
+  }
+  setTimeout(poll, 2000);
+}
+
+poll();
+requestAnimationFrame(render);

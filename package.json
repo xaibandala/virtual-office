@@ -1,0 +1,13 @@
+{
+  "name": "virtual-office",
+  "version": "1.0.0",
+  "description": "A pixel-art office that shows what your Claude Code and Codex sessions are doing.",
+  "main": "server.js",
+  "private": true,
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
