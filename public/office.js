@@ -857,7 +857,7 @@ function buildRoom(hour) {
   g.fillRect(406, 424, 5, 172); g.fillRect(591, 424, 5, 172);
   g.fillStyle = '#8fb3c2'; g.fillRect(406, 424, 2, 172); g.fillRect(594, 424, 2, 172);
   R(452, 412, 96, 14, '#2a1f17');
-  label(`${BOSS_NAME.toUpperCase()} · BOSS`, 500, 419, 10, '#e8b84a');
+  label(`${BOSS_NAME.toUpperCase()} BOSS`, 500, 419, 10, '#e8b84a');
   R(BOSS_DESK.x - 22, BOSS_DESK.y - 50, 44, 48, '#3a1d1d'); R(BOSS_DESK.x - 18, BOSS_DESK.y - 46, 36, 40, '#5a2a2a');
   R(BOSS_DESK.x - 18, BOSS_DESK.y - 46, 36, 4, '#6e3636');
 
@@ -1063,7 +1063,7 @@ function drawBossDesk(t) {
   rect(x - 4, y - 10, 10, 4, '#e8b84a'); rect(x - 1, y - 6, 4, 8, '#e8b84a'); rect(x - 4, y + 2, 10, 3, '#c9a24a');
   // name plate
   rect(x - 44, y + 35, 88, 14, '#1a0d07');
-  text(`${BOSS_NAME.toUpperCase()} · BOSS`, x, y + 42.5, { size: 10, color: '#e8b84a' });
+  text(`${BOSS_NAME.toUpperCase()} BOSS`, x, y + 42.5, { size: 10, color: '#e8b84a' });
 }
 
 // ---------- people ----------
